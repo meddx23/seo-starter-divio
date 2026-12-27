@@ -1,13 +1,3 @@
-I found the **4 real bugs** in `v1.9.0` (and `v1.9.1`) that can trigger a WordPress fatal error on upload or activation:
-
-1. **`dbDelta()` SQL Formatting Bug (Biggest culprit on upgrade/activation):** WordPress’s `dbDelta()` requires **one column per line** inside `CREATE TABLE`. Putting multiple columns on the same line causes `dbDelta()` to generate broken `ALTER TABLE` SQL when upgrading from `v1.2.1` / `v1.6.0`.
-2. **Database Upgrade Running Too Early (`plugins_loaded`):** `Divio_DB::maybe_upgrade()` was running during `plugins_loaded` instead of `admin_init`.
-3. **Missing `mbstring` Fatal Error:** Calls to `mb_strlen()` / `mb_substr()` crash with a fatal error if your web host doesn't have PHP `mbstring` enabled. Added safe fallbacks.
-4. **Unguarded `get_terms()` / `wp_robots` / `DOMXPath` Types:** If `get_terms()` returns a `WP_Error` or another plugin passes a non-array into `wp_robots` / `the_content`, PHP 8 throws a `TypeError` crash.
-
-Here is the fixed, rock-solid **`v1.9.2`** (with all step-by-step per-page reports + B&W PDF intact). Update `seo-starter-divio/seo-starter-divio.php` on GitHub and publish Release **`v1.9.2`**:
-
-```php
 <?php
 /**
  * Plugin Name: SEO Starter Divio
