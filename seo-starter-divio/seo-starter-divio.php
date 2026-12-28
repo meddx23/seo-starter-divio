@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: SEO Starter Divio
- * Description: 2026-2027 SEO Audit Engine: Sitemap-Only Crawler, Elementor & Full-Page Paragraph Reader, Step-by-Step Checklists, B&W PDF, Content Decay, Hero LCP, PageSpeed API, Internal Link Finder, IndexNow & AI Bot Log.
- * Version: 1.9.5
+ * Description: 2026-2027 SEO Audit & High-DA Backlink Finder: Sitemap Crawler, Elementor Paragraph Reader, Step-by-Step B&W PDF, Content Decay, PageSpeed API, IndexNow, AI Log, Schema & Cleanup.
+ * Version: 2.0.0
  * Author: Divio
  * Text Domain: seo-starter-divio
  * Requires at least: 6.0
@@ -13,7 +13,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'DIVIO_SEO_VERSION', '1.9.5' );
+define( 'DIVIO_SEO_VERSION', '2.0.0' );
 define( 'DIVIO_SEO_FILE', __FILE__ );
 define( 'DIVIO_SEO_BASENAME', plugin_basename( __FILE__ ) );
 
@@ -33,18 +33,27 @@ final class Divio_SEO_Plugin {
 		add_action( 'transition_post_status', array( __CLASS__, 'ping_indexnow' ), 10, 3 );
 		add_filter( 'wp_robots', array( __CLASS__, 'enforce_noindex' ), 99 );
 		add_filter( 'the_content', array( __CLASS__, 'enforce_sponsored' ), 99 );
-		add_action( 'wp_head', array( 'Divio_Technical_SEO', 'output_schema' ), 20 );
+		$s = get_option( 'divio_seo_settings', array() );
+		if ( ! is_admin() && ! empty( $s['auto_schema'] ) ) {
+			add_action( 'wp_head', array( 'Divio_Technical_SEO', 'output_schema' ), 20 );
+			if ( ! isset( $s['auto_faq'] ) || ! empty( $s['auto_faq'] ) ) {
+				add_filter( 'wpseo_schema_graph', array( 'Divio_Schema', 'observe' ), PHP_INT_MAX );
+				add_filter( 'rank_math/schema/validated_data', array( 'Divio_Schema', 'observe' ), PHP_INT_MAX );
+				add_filter( 'the_content', array( 'Divio_Schema', 'collect' ), PHP_INT_MAX );
+				add_filter( 'elementor/frontend/the_content', array( 'Divio_Schema', 'collect' ), PHP_INT_MAX );
+				add_action( 'wp_footer', array( 'Divio_Schema', 'footer' ), 99 );
+			}
+		}
 	}
 
 	public static function activate() {
 		Divio_DB::create_tables();
-		Divio_DB::purge_non_sitemap_audits();
 		update_option( 'divio_db_version', DIVIO_SEO_VERSION );
 		Divio_Cron::schedule();
 		if ( ! get_option( 'divio_indexnow_key' ) ) { update_option( 'divio_indexnow_key', wp_generate_password( 32, false, false ) ); }
 		if ( false === get_option( 'divio_seo_settings' ) ) {
 			update_option( 'divio_seo_settings', array(
-				'auto_sponsored' => 0, 'auto_noindex_thin' => 0, 'auto_schema' => 1, 'auto_backlink_catch' => 1, 'auto_llms_txt' => 0, 'auto_indexnow' => 1,
+				'auto_sponsored' => 0, 'auto_noindex_thin' => 0, 'auto_schema' => 1, 'auto_faq' => 1, 'auto_backlink_catch' => 1, 'auto_llms_txt' => 0, 'auto_indexnow' => 1,
 				'thin_word_limit' => 250, 'affiliate_patterns' => '/go/,/out/,/ref/,?aff=,amzn.to,bit.ly', 'psi_api_key' => '', 'brand_voice' => '', 'update_manifest_url' => '',
 			) );
 		}
@@ -62,7 +71,6 @@ final class Divio_SEO_Plugin {
 		$c = get_terms( array( 'taxonomy' => $tax, 'hide_empty' => $hide_empty, 'fields' => 'count' ) );
 		return is_numeric( $c ) ? (int) $c : 0;
 	}
-
 	public static function get_indexnow_key(): string {
 		$k = (string) get_option( 'divio_indexnow_key', '' );
 		if ( ! $k ) { $k = wp_generate_password( 32, false, false ); update_option( 'divio_indexnow_key', $k ); }
@@ -85,8 +93,7 @@ final class Divio_SEO_Plugin {
 	public static function ping_indexnow( $new, $old, $post ) {
 		if ( 'publish' !== $new || ! is_object( $post ) || wp_is_post_revision( $post->ID ) ) { return; }
 		$s = get_option( 'divio_seo_settings', array() );
-		if ( isset( $s['auto_indexnow'] ) && empty( $s['auto_indexnow'] ) ) { return; }
-		if ( ! in_array( $post->post_type, Divio_Auditors::public_post_types(), true ) ) { return; }
+		if ( ( isset( $s['auto_indexnow'] ) && empty( $s['auto_indexnow'] ) ) || ! in_array( $post->post_type, Divio_Auditors::public_post_types(), true ) ) { return; }
 		$key = self::get_indexnow_key(); $host = (string) wp_parse_url( home_url(), PHP_URL_HOST );
 		wp_remote_post( 'https://api.indexnow.org/indexnow', array(
 			'blocking' => false, 'timeout' => 3, 'headers' => array( 'Content-Type' => 'application/json; charset=utf-8' ),
@@ -95,10 +102,9 @@ final class Divio_SEO_Plugin {
 	}
 
 	public static function track_frontend_signals() {
-		$ua  = strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ?? '' ) ) );
+		$ua = strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ?? '' ) ) );
 		$ref = esc_url_raw( wp_unslash( $_SERVER['HTTP_REFERER'] ?? '' ) );
 		$cur = home_url( add_query_arg( array() ) );
-
 		$bot_hit = '';
 		foreach ( array( 'OAI-SearchBot', 'GPTBot', 'PerplexityBot', 'Claude-SearchBot', 'Googlebot' ) as $b ) {
 			if ( false !== strpos( $ua, strtolower( $b ) ) ) { $bot_hit = $b; break; }
@@ -119,7 +125,6 @@ final class Divio_SEO_Plugin {
 			if ( count( $log['pages'] ) > 35 ) { arsort( $log['pages'] ); $log['pages'] = array_slice( $log['pages'], 0, 35, true ); }
 			update_option( 'divio_ai_log', $log, false );
 		}
-
 		if ( ! $ref ) { return; }
 		$s = get_option( 'divio_seo_settings', array() );
 		if ( isset( $s['auto_backlink_catch'] ) && empty( $s['auto_backlink_catch'] ) ) { return; }
@@ -155,11 +160,10 @@ add_action( 'plugins_loaded', array( 'Divio_SEO_Plugin', 'init' ) );
 class Divio_DB {
 	public static function table_links(): string { global $wpdb; return $wpdb->prefix . 'divio_links'; }
 	public static function table_audits(): string { global $wpdb; return $wpdb->prefix . 'divio_audits'; }
+	public static function stage(): string { global $wpdb; return $wpdb->prefix . 'divio_audit_stage'; }
 	public static function maybe_upgrade() {
 		if ( DIVIO_SEO_VERSION !== get_option( 'divio_db_version' ) ) {
-			self::create_tables();
-			self::purge_non_sitemap_audits();
-			update_option( 'divio_db_version', DIVIO_SEO_VERSION );
+			self::create_tables(); Divio_Cron::schedule(); update_option( 'divio_db_version', DIVIO_SEO_VERSION );
 		}
 	}
 	public static function create_tables() {
@@ -180,39 +184,48 @@ class Divio_DB {
 			KEY link_type (link_type),
 			KEY last_checked (last_checked)
 		) {$cc};" );
-		dbDelta( "CREATE TABLE {$at} (
-			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-			post_id bigint(20) unsigned NOT NULL,
-			spam_risk_score int(11) NOT NULL DEFAULT 0,
-			content_score int(11) NOT NULL DEFAULT 100,
-			ai_citation_score int(11) NOT NULL DEFAULT 0,
-			seo_title varchar(255) NOT NULL DEFAULT '',
-			meta_desc varchar(320) NOT NULL DEFAULT '',
-			incoming_links int(11) NOT NULL DEFAULT 0,
-			outgoing_internal int(11) NOT NULL DEFAULT 0,
-			spam_flags longtext NOT NULL,
-			content_flags longtext NOT NULL,
-			paragraph_edits longtext NOT NULL,
-			recommendations longtext NOT NULL,
-			audited_at datetime NOT NULL,
-			PRIMARY KEY  (id),
-			UNIQUE KEY post_id (post_id),
-			KEY spam_risk_score (spam_risk_score)
-		) {$cc};" );
-	}
-	public static function purge_non_sitemap_audits( array $sitemap_urls = array() ) {
-		global $wpdb; $t = self::table_audits(); $allowed = Divio_Auditors::public_post_types();
-		foreach ( ( $wpdb->get_results( "SELECT id, post_id FROM {$t}" ) ?: array() ) as $r ) {
-			$p = get_post( (int) $r->post_id );
-			$bad = ! $p || 'publish' !== $p->post_status || ! in_array( $p->post_type, $allowed, true ) || Divio_Auditors::is_post_noindex( (int) $r->post_id );
-			if ( ! $bad && ! empty( $sitemap_urls ) && empty( $sitemap_urls[ Divio_SEO_Plugin::norm_url( (string) get_permalink( (int) $r->post_id ) ) ] ) ) { $bad = true; }
-			if ( $bad ) { $wpdb->delete( $t, array( 'id' => (int) $r->id ), array( '%d' ) ); }
+		foreach ( array( $at, self::stage() ) as $table ) {
+			dbDelta( "CREATE TABLE {$table} (
+				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+				post_id bigint(20) unsigned NOT NULL,
+				spam_risk_score int(11) NOT NULL DEFAULT 0,
+				content_score int(11) NOT NULL DEFAULT 100,
+				ai_citation_score int(11) NOT NULL DEFAULT 0,
+				seo_title varchar(255) NOT NULL DEFAULT '',
+				meta_desc varchar(320) NOT NULL DEFAULT '',
+				incoming_links int(11) NOT NULL DEFAULT 0,
+				outgoing_internal int(11) NOT NULL DEFAULT 0,
+				spam_flags longtext NOT NULL,
+				content_flags longtext NOT NULL,
+				paragraph_edits longtext NOT NULL,
+				recommendations longtext NOT NULL,
+				audited_at datetime NOT NULL,
+				PRIMARY KEY  (id),
+				UNIQUE KEY post_id (post_id),
+				KEY spam_risk_score (spam_risk_score)
+			) {$cc};" );
 		}
+	}
+	public static function publish( int $expected ): bool {
+		global $wpdb; $live = self::table_audits(); $work = self::stage();
+		if ( $expected < 1 || (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$work}" ) !== $expected ) { return false; }
+		$cols = 'post_id,spam_risk_score,content_score,ai_citation_score,seo_title,meta_desc,incoming_links,outgoing_internal,spam_flags,content_flags,paragraph_edits,recommendations,audited_at';
+		$st = ( ! defined( 'DB_ENGINE' ) || 'sqlite' !== DB_ENGINE ) ? $wpdb->get_row( $wpdb->prepare( 'SHOW TABLE STATUS WHERE Name = %s', $live ) ) : null;
+		$tx = $st && 'innodb' === strtolower( (string) $st->Engine );
+		if ( $tx && false === $wpdb->query( 'START TRANSACTION' ) ) { $tx = false; }
+		$ok = false;
+		try {
+			if ( false === $wpdb->query( "DELETE FROM {$live}" ) ) { return false; }
+			if ( false === $wpdb->query( "INSERT INTO {$live} ({$cols}) SELECT {$cols} FROM {$work}" ) ) { return false; }
+			if ( (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$live}" ) !== $expected ) { return false; }
+			$ok = $tx ? ( false !== $wpdb->query( 'COMMIT' ) ) : true;
+			return $ok;
+		} finally { if ( $tx && ! $ok ) { $wpdb->query( 'ROLLBACK' ); } }
 	}
 	public static function link_exists( string $src ): bool { global $wpdb; return (bool) $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM ' . self::table_links() . ' WHERE source_url = %s LIMIT 1', esc_url_raw( $src ) ) ); }
 	public static function insert_link( string $src, string $tgt, string $type ): int {
 		global $wpdb; $src = esc_url_raw( $src ); if ( ! $src || self::link_exists( $src ) ) { return 0; }
-		$allowed = array( 'web20', 'web30', 'guest_post', 'parasite', 'other' );
+		$allowed = array( 'web20', 'web30', 'guest_post', 'parasite', 'directory', 'other' );
 		$wpdb->insert( self::table_links(), array( 'source_url' => $src, 'target_url' => esc_url_raw( $tgt ), 'link_type' => in_array( $type, $allowed, true ) ? $type : 'other', 'created_at' => current_time( 'mysql' ) ), array( '%s', '%s', '%s', '%s' ) );
 		return (int) $wpdb->insert_id;
 	}
@@ -222,21 +235,22 @@ class Divio_DB {
 	}
 	public static function save_audit( int $pid, int $spam, int $content, int $ai, string $title, string $desc, int $out_int, array $sf, array $cf, array $pe, array $recs ) {
 		global $wpdb;
-		$wpdb->replace( self::table_audits(), array(
+		return false !== $wpdb->replace( self::stage(), array(
 			'post_id' => $pid, 'spam_risk_score' => max( 0, min( 100, $spam ) ), 'content_score' => max( 0, min( 100, $content ) ),
 			'ai_citation_score' => max( 0, min( 100, $ai ) ), 'seo_title' => Divio_SEO_Plugin::ssub( $title, 0, 250 ), 'meta_desc' => Divio_SEO_Plugin::ssub( $desc, 0, 315 ),
 			'outgoing_internal' => $out_int, 'spam_flags' => wp_json_encode( $sf ), 'content_flags' => wp_json_encode( $cf ),
 			'paragraph_edits' => wp_json_encode( $pe ), 'recommendations' => wp_json_encode( $recs ), 'audited_at' => current_time( 'mysql' ),
 		), array( '%d', '%d', '%d', '%d', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s' ) );
 	}
-	public static function get_audits( int $limit = 1000, int $pid = 0 ): array {
-		global $wpdb; $t = self::table_audits();
+	public static function get_audits( int $limit = 1000, int $pid = 0, bool $staged = false ): array {
+		global $wpdb; $t = $staged ? self::stage() : self::table_audits();
 		$res = $pid > 0 ? $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$t} WHERE post_id = %d", $pid ) ) : $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$t} ORDER BY spam_risk_score DESC, content_score ASC LIMIT %d", $limit ) );
 		return is_array( $res ) ? $res : array();
 	}
-	public static function update_incoming_counts( array $counts ) {
-		global $wpdb; $t = self::table_audits(); $wpdb->query( "UPDATE {$t} SET incoming_links = 0" );
-		foreach ( $counts as $pid => $cnt ) { $wpdb->update( $t, array( 'incoming_links' => (int) $cnt ), array( 'post_id' => (int) $pid ), array( '%d' ), array( '%d' ) ); }
+	public static function update_incoming_counts( array $counts ): bool {
+		global $wpdb;
+		foreach ( $counts as $pid => $cnt ) { if ( false === $wpdb->update( self::stage(), array( 'incoming_links' => (int) $cnt ), array( 'post_id' => (int) $pid ), array( '%d' ), array( '%d' ) ) ) { return false; } }
+		return true;
 	}
 	public static function get_summary(): array {
 		global $wpdb; $a = self::table_audits(); $l = self::table_links();
@@ -306,6 +320,120 @@ class Divio_Site_Kit {
 	}
 }
 
+final class Divio_Schema {
+	const ARTICLES = array( 'Article', 'BlogPosting', 'NewsArticle', 'TechArticle', 'ScholarlyArticle' );
+	const PAGE_TYPES = array( 'FAQPage', 'Service', 'Product', 'Event', 'HowTo', 'Recipe', 'AboutPage', 'ContactPage', 'CollectionPage', 'ProfilePage', 'MedicalWebPage' );
+	const OTHER_TYPES = array( 'WebPage', 'WebSite', 'Organization', 'Person', 'LocalBusiness', 'Corporation', 'Store', 'Restaurant', 'ProfessionalService', 'OnlineStore', 'VideoObject', 'Course', 'SoftwareApplication', 'ItemList', 'QAPage', 'Review', 'Blog' );
+	private static $provider_faq = false; private static $pending = array(); private static $embedded = false;
+
+	public static function text( $s ): string {
+		if ( ! is_string( $s ) ) { return ''; }
+		$s = preg_replace( '~<(?:br|/?(?:p|div|li|h[1-6]|summary|details|tr|td))\b[^>]*>~i', ' ', $s );
+		return trim( (string) preg_replace( '/[\s\p{Z}]+/u', ' ', html_entity_decode( wp_strip_all_tags( $s ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ) );
+	}
+	private static function comparable( string $s ): string { return strtr( $s, array( '’' => "'", '‘' => "'", '“' => '"', '”' => '"' ) ); }
+	private static function body_text( string $html ): string { return self::comparable( self::text( preg_replace( '~<!--.*?-->|<(template|noscript|textarea|title)\b[^>]*>.*?</\1\s*>~is', '', $html ) ) ); }
+	private static function types( array $node ): array {
+		$out = array();
+		foreach ( (array) ( $node['@type'] ?? array() ) as $t ) { if ( is_string( $t ) && preg_match( '~^(?:https?://schema\.org/)?([A-Za-z][A-Za-z0-9]*)$~D', $t, $m ) ) { $out[] = $m[1]; } }
+		return array_unique( $out );
+	}
+	public static function observe( $data ) {
+		if ( ( is_array( $data ) || is_object( $data ) ) && self::has_faq( (array) $data ) ) { self::$provider_faq = true; }
+		return $data;
+	}
+	private static function has_faq( array $data, int $depth = 0 ): bool {
+		if ( $depth > 12 ) { return false; }
+		if ( in_array( 'FAQPage', self::types( $data ), true ) ) { return true; }
+		foreach ( $data as $v ) { if ( ( is_array( $v ) || is_object( $v ) ) && self::has_faq( (array) $v, $depth + 1 ) ) { return true; } }
+		return false;
+	}
+	public static function emit( array $data ) {
+		$json = wp_json_encode( array( '@context' => 'https://schema.org' ) + $data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
+		if ( $json ) { echo '<script type="application/ld+json" class="divio-schema">' . $json . "</script>\n"; }
+	}
+	public static function collect( $html ) {
+		if ( ! is_string( $html ) || ! is_singular() || is_preview() || is_feed() || is_404() || get_the_ID() !== get_queried_object_id() || self::$provider_faq || self::$embedded ) { return $html; }
+		$p = get_queried_object(); if ( ! ( $p instanceof WP_Post ) || 'publish' !== $p->post_status || '' !== $p->post_password ) { return $html; }
+		$items = get_post_meta( $p->ID, '_divio_faq_items', true ); if ( ! is_array( $items ) || ! $items ) { return $html; }
+		if ( false !== stripos( $html, 'ld+json' ) && self::inspect( $html )['has_faq'] ) { self::$embedded = true; return $html; }
+		$body = self::body_text( $html );
+		foreach ( $items as $item ) {
+			if ( ! is_array( $item ) ) { continue; }
+			$q = self::text( $item['q'] ?? '' ); $a = self::text( $item['a'] ?? '' );
+			if ( '' === $q || '' === $a || false === strpos( $body, self::comparable( $q ) ) || false === strpos( $body, self::comparable( $a ) ) ) { continue; }
+			$key = strtolower( self::comparable( $q ) );
+			if ( ! isset( self::$pending[ $key ] ) ) { self::$pending[ $key ] = array( '@type' => 'Question', 'name' => $q, 'acceptedAnswer' => array( '@type' => 'Answer', 'text' => $a ) ); }
+		}
+		return $html;
+	}
+	public static function footer() {
+		if ( self::$pending && ! self::$provider_faq && ! self::$embedded && ! is_feed() && ! is_preview() ) {
+			self::emit( array( '@type' => 'FAQPage', 'mainEntity' => array_values( self::$pending ) ) ); self::$pending = array();
+		}
+	}
+	private static function read_tags( string $html, array &$og, array &$scripts ): bool {
+		if ( '' === trim( $html ) ) { return false; }
+		if ( method_exists( 'WP_HTML_Tag_Processor', 'get_modifiable_text' ) ) {
+			$tags = new WP_HTML_Tag_Processor( $html ); $skip = 0;
+			while ( $tags->next_tag( array( 'tag_closers' => 'visit' ) ) ) {
+				$tag = $tags->get_tag();
+				if ( 'TEMPLATE' === $tag || 'NOSCRIPT' === $tag ) { $skip = max( 0, $skip + ( $tags->is_tag_closer() ? -1 : 1 ) ); continue; }
+				if ( $skip || $tags->is_tag_closer() ) { continue; }
+				if ( 'SCRIPT' === $tag && self::is_ld( $tags->get_attribute( 'type' ) ) ) { $scripts[] = $tags->get_modifiable_text(); }
+				elseif ( 'META' === $tag && '' !== trim( (string) $tags->get_attribute( 'content' ) ) ) { $og[ strtolower( (string) $tags->get_attribute( 'property' ) ) ] = true; }
+			}
+			return ! $tags->paused_at_incomplete_token();
+		}
+		if ( ! class_exists( 'DOMDocument' ) ) { return false; }
+		$last = strripos( $html, '<script' ); if ( false !== $last && ! preg_match( '~</script\s*>~i', $html, $c, 0, $last ) ) { return false; }
+		$dom = new DOMDocument(); if ( ! $dom->loadHTML( '<?xml encoding="utf-8" ?>' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING ) ) { return false; }
+		foreach ( ( new DOMXPath( $dom ) )->query( '//*[self::meta or self::script][not(ancestor::template or ancestor::noscript)]' ) as $tag ) {
+			if ( 'script' === $tag->tagName && self::is_ld( $tag->getAttribute( 'type' ) ) ) { $scripts[] = $tag->textContent; }
+			elseif ( 'meta' === $tag->tagName && '' !== trim( $tag->getAttribute( 'content' ) ) ) { $og[ strtolower( $tag->getAttribute( 'property' ) ) ] = true; }
+		}
+		return true;
+	}
+	private static function is_ld( $type ): bool { return is_string( $type ) && 'application/ld+json' === strtolower( trim( explode( ';', $type, 2 )[0] ) ); }
+	private static function context( $c ): bool {
+		if ( is_string( $c ) ) { return (bool) preg_match( '~^https?://(?:www\.)?schema\.org/?$~iD', $c ); }
+		if ( is_object( $c ) ) { return self::context( $c->{'@vocab'} ?? null ); }
+		if ( is_array( $c ) ) { foreach ( $c as $i ) { if ( self::context( $i ) ) { return true; } } }
+		return false;
+	}
+	private static function nodes( $data, bool $ctx, array &$nodes, array &$issues ) {
+		if ( is_array( $data ) && $data ) { foreach ( $data as $i ) { self::nodes( $i, $ctx, $nodes, $issues ); } return; }
+		if ( ! is_object( $data ) ) { $issues[] = 'Empty or non-object JSON-LD'; return; }
+		$n = (array) $data; if ( array_key_exists( '@context', $n ) ) { $ctx = self::context( $n['@context'] ); }
+		if ( isset( $n['@graph'] ) ) { self::nodes( $n['@graph'], $ctx, $nodes, $issues ); }
+		if ( isset( $n['@type'] ) && ! is_object( $n['@type'] ) && $ctx && self::types( $n ) ) { $nodes[] = $n; }
+		elseif ( ! isset( $n['@graph'] ) && ! ( $ctx && isset( $n['@id'] ) && 1 === count( $n ) ) ) { $issues[] = 'Missing Schema.org context or type'; }
+	}
+	public static function inspect( string $html ): array {
+		$og = $scripts = $issues = $nodes = $types = $ids = array();
+		$read = self::read_tags( $html, $og, $scripts );
+		foreach ( $scripts as $code ) {
+			$doc = json_decode( trim( $code ), false, 64 );
+			if ( JSON_ERROR_NONE !== json_last_error() ) { $issues[] = 'Malformed JSON-LD'; continue; }
+			self::nodes( $doc, false, $nodes, $issues );
+		}
+		foreach ( $nodes as $n ) { if ( is_string( $n['@id'] ?? null ) ) { $ids[ $n['@id'] ] = $n; } }
+		$faqs = 0; $articles = 0;
+		foreach ( $nodes as $n ) {
+			$names = self::types( $n ); if ( array_intersect( self::ARTICLES, $names ) ) { ++$articles; }
+			foreach ( $names as $type ) {
+				if ( 'FAQPage' === $type ) { ++$faqs; }
+				elseif ( in_array( $type, self::ARTICLES, true ) && '' === self::text( $n['headline'] ?? '' ) ) { $issues[] = 'Article without headline'; continue; }
+				elseif ( ! in_array( $type, self::OTHER_TYPES, true ) && ! in_array( $type, self::PAGE_TYPES, true ) && ! in_array( $type, self::ARTICLES, true ) ) { continue; }
+				$types[ $type ] = true;
+			}
+		}
+		if ( $faqs > 1 ) { $issues[] = 'Multiple FAQPage nodes'; }
+		if ( ! $read ) { $issues[] = 'HTML unavailable or incomplete'; }
+		return array( 'read' => $read, 'og' => isset( $og['og:title'], $og['og:image'] ), 'types' => array_keys( $types ), 'has_faq' => $faqs > 0, 'issues' => array_unique( $issues ), 'scripts' => count( $scripts ) );
+	}
+}
+
 class Divio_Technical_SEO {
 	public static function run_psi_mobile(): array {
 		$s = get_option( 'divio_seo_settings', array() ); $key = trim( (string) ( $s['psi_api_key'] ?? '' ) );
@@ -329,29 +457,22 @@ class Divio_Technical_SEO {
 		$checks[] = array( 'sev' => $wok ? 'PASS' : 'HIGH', 'label' => '3. WWW vs Non-WWW Redirect', 'detail' => "https://{$alt}/ -> HTTP {$ac}", 'how' => $wok ? 'OK.' : "Step: Add 301 redirect from {$alt} to {$host}." );
 		$perm = (string) get_option( 'permalink_structure' );
 		$checks[] = array( 'sev' => $perm ? 'PASS' : 'CRITICAL', 'label' => '4. Permalink Structure', 'detail' => $perm ?: 'Plain ?p=123', 'how' => $perm ? 'OK.' : 'Step: Settings -> Permalinks -> Post name.' );
-
 		$rr = wp_remote_get( home_url( '/robots.txt' ), array( 'timeout' => 8 ) ); $rc = is_wp_error( $rr ) ? 0 : (int) wp_remote_retrieve_response_code( $rr ); $rb = is_wp_error( $rr ) ? '' : (string) wp_remote_retrieve_body( $rr );
 		$dis = (bool) preg_match( '/Disallow:\s*\/\s*$/mi', $rb ); $blk = (bool) preg_match( '/Disallow:\s*\/wp-(content|includes)/i', $rb ); $hsm = ( false !== stripos( $rb, 'sitemap:' ) );
 		$checks[] = array( 'sev' => ( 200 === $rc && ! $dis && ! $blk ) ? ( $hsm ? 'PASS' : 'MED' ) : 'CRITICAL', 'label' => '5. robots.txt & Asset Crawlability', 'detail' => "HTTP {$rc}" . ( $dis ? ' | BLOCKS ROOT!' : '' ) . ( $blk ? ' | Blocks CSS/JS!' : '' ), 'how' => $dis ? 'Step: Remove Disallow: /.' : ( $hsm ? 'OK.' : 'Step: Add Sitemap: ' . home_url( '/wp-sitemap.xml' ) ) );
-
 		$blocked_ai = array();
-		foreach ( array( 'Googlebot', 'OAI-SearchBot', 'PerplexityBot', 'Claude-SearchBot', 'GPTBot' ) as $bot ) {
-			if ( preg_match( '/User-agent:\s*' . preg_quote( $bot, '/' ) . '\s*[\r\n]+Disallow:\s*\/\s*$/mi', $rb ) ) { $blocked_ai[] = $bot; }
-		}
+		foreach ( array( 'Googlebot', 'OAI-SearchBot', 'PerplexityBot', 'Claude-SearchBot', 'GPTBot' ) as $bot ) { if ( preg_match( '/User-agent:\s*' . preg_quote( $bot, '/' ) . '\s*[\r\n]+Disallow:\s*\/\s*$/mi', $rb ) ) { $blocked_ai[] = $bot; } }
 		$checks[] = array( 'sev' => empty( $blocked_ai ) ? 'PASS' : 'HIGH', 'label' => '6. AI Retrieval Bots in robots.txt', 'detail' => empty( $blocked_ai ) ? 'OAI-SearchBot, PerplexityBot, Claude-SearchBot & Googlebot allowed' : 'Blocked: ' . implode( ', ', $blocked_ai ), 'how' => empty( $blocked_ai ) ? 'OK.' : 'Step: Allow AI search bots in robots.txt.' );
-
 		$s = get_option( 'divio_seo_settings', array() );
-		$checks[] = array( 'sev' => ! isset( $s['auto_indexnow'] ) || ! empty( $s['auto_indexnow'] ) ? 'PASS' : 'MED', 'label' => '7. IndexNow (Bing & ChatGPT Ping)', 'detail' => 'Key: /' . Divio_SEO_Plugin::get_indexnow_key() . '.txt', 'how' => 'Active: Auto-pings api.indexnow.org on publish.' );
+		$checks[] = array( 'sev' => ! isset( $s['auto_indexnow'] ) || ! empty( $s['auto_indexnow'] ) ? 'PASS' : 'MED', 'label' => '7. IndexNow (Bing & ChatGPT)', 'detail' => 'Key: /' . Divio_SEO_Plugin::get_indexnow_key() . '.txt', 'how' => 'Active: Auto-pings api.indexnow.org on publish.' );
 		$lr = wp_remote_get( home_url( '/llms.txt' ), array( 'timeout' => 5 ) ); $lc = is_wp_error( $lr ) ? 0 : (int) wp_remote_retrieve_response_code( $lr );
 		$checks[] = array( 'sev' => 200 === $lc ? 'PASS' : 'MED', 'label' => '8. /llms.txt AI Agent Map', 'detail' => 200 === $lc ? 'Live' : 'Not enabled', 'how' => 200 === $lc ? 'OK.' : 'Step: Optional — enable Auto /llms.txt in Settings.' );
-
 		$sm_ok = false; $sm_u = ''; $sm_cnt = 0;
 		foreach ( array( '/sitemap_index.xml', '/wp-sitemap.xml', '/sitemap.xml' ) as $cand ) {
 			$sr = wp_remote_get( home_url( $cand ), array( 'timeout' => 8 ) );
 			if ( ! is_wp_error( $sr ) && 200 === (int) wp_remote_retrieve_response_code( $sr ) ) { $sb = (string) wp_remote_retrieve_body( $sr ); if ( false !== strpos( $sb, '<urlset' ) || false !== strpos( $sb, '<sitemap' ) ) { $sm_ok = true; $sm_u = home_url( $cand ); $sm_cnt = substr_count( $sb, '<loc>' ); break; } }
 		}
 		$checks[] = array( 'sev' => $sm_ok ? 'PASS' : 'CRITICAL', 'label' => '9. XML Sitemap', 'detail' => $sm_ok ? "{$sm_u} ({$sm_cnt} entries)" : 'Missing', 'how' => $sm_ok ? 'Submit in Search Console.' : 'Step: Settings -> Permalinks -> Save.' );
-
 		$trust = array( 'about' => false, 'contact' => false, 'privacy' => false );
 		foreach ( ( get_pages( array( 'post_status' => 'publish' ) ) ?: array() ) as $pg ) {
 			$st = strtolower( $pg->post_name . ' ' . $pg->post_title );
@@ -361,11 +482,8 @@ class Divio_Technical_SEO {
 		}
 		$miss_tr = array_keys( array_filter( $trust, function ( $v ) { return ! $v; } ) );
 		$checks[] = array( 'sev' => empty( $miss_tr ) ? 'PASS' : 'HIGH', 'label' => '10. E-E-A-T Trust Pages', 'detail' => empty( $miss_tr ) ? 'About, Contact & Privacy live' : 'Missing: ' . implode( ', ', $miss_tr ), 'how' => empty( $miss_tr ) ? 'OK.' : 'Step: Publish About Us, Contact & Privacy Policy pages.' );
-
 		$total_tags = Divio_SEO_Plugin::term_count( 'post_tag', false );
-		$empty_tags = max( 0, $total_tags - Divio_SEO_Plugin::term_count( 'post_tag', true ) );
-		$checks[] = array( 'sev' => $total_tags > 40 ? 'MED' : 'PASS', 'label' => '11. WordPress Tag Archive Bloat', 'detail' => "{$total_tags} tags ({$empty_tags} empty)", 'how' => $total_tags > 40 ? 'Step: Delete 1-post tags & noindex /tag/ archives.' : 'Clean.' );
-
+		$checks[] = array( 'sev' => $total_tags > 40 ? 'MED' : 'PASS', 'label' => '11. WordPress Tag Archive Bloat', 'detail' => "{$total_tags} tags", 'how' => $total_tags > 40 ? 'Step: Delete 1-post tags & noindex /tag/.' : 'Clean.' );
 		$t0 = microtime( true ); $hr = wp_remote_get( home_url( '/' ), array( 'timeout' => 10 ) ); $ms = round( ( microtime( true ) - $t0 ) * 1000 );
 		if ( ! is_wp_error( $hr ) && 200 === (int) wp_remote_retrieve_response_code( $hr ) ) {
 			$html = (string) wp_remote_retrieve_body( $hr ); $hdrs = wp_remote_retrieve_headers( $hr ); $kb = round( strlen( $html ) / 1024, 1 );
@@ -382,9 +500,10 @@ class Divio_Technical_SEO {
 			$h1c = preg_match_all( '/<h1\b/i', $html );
 			$checks[] = array( 'sev' => 1 === $h1c ? 'PASS' : 'HIGH', 'label' => '18. Homepage H1 Count', 'detail' => "{$h1c} <h1> tag(s)", 'how' => 1 === $h1c ? 'OK.' : 'Step: Ensure homepage has 1 <h1>.' );
 			$hero_lazy = (bool) preg_match( '/<img\b[^>]*loading=["\']lazy["\']/i', substr( $html, 0, 25000 ) );
-			$checks[] = array( 'sev' => $hero_lazy ? 'HIGH' : 'PASS', 'label' => '19. Hero Image LCP Trap (loading="lazy")', 'detail' => $hero_lazy ? 'First image has loading="lazy"' : 'Clear', 'how' => $hero_lazy ? 'Step: Remove loading="lazy" from top hero image & add fetchpriority="high".' : 'OK.' );
-			$og = (bool) preg_match( '/property=["\']og:title["\']/i', $html ) && (bool) preg_match( '/property=["\']og:image["\']/i', $html );
-			$checks[] = array( 'sev' => $og ? 'PASS' : 'MED', 'label' => '20. OpenGraph & JSON-LD Schema', 'detail' => 'OG: ' . ( $og ? 'Yes' : 'No' ) . ' | Schema: ' . ( false !== stripos( $html, 'application/ld+json' ) ? 'Yes' : 'No' ), 'how' => 'Step: Check Auto-Schema & set Featured Images.' );
+			$checks[] = array( 'sev' => $hero_lazy ? 'HIGH' : 'PASS', 'label' => '19. Hero Image LCP Trap', 'detail' => $hero_lazy ? 'Top image has loading="lazy"' : 'Clear', 'how' => $hero_lazy ? 'Step: Remove loading="lazy" from top hero image & add fetchpriority="high".' : 'OK.' );
+			$r = Divio_Schema::inspect( $html );
+			$checks[] = array( 'sev' => ( $r['og'] ) ? 'PASS' : 'MED', 'label' => '20a. Open Graph Tags', 'detail' => $r['og'] ? 'Title & image present' : 'Missing og:title/image', 'how' => $r['og'] ? 'OK.' : 'Step: Set Featured Image & OG tags.' );
+			$checks[] = array( 'sev' => ( $r['types'] && ! $r['issues'] ) ? 'PASS' : 'MED', 'label' => '20b. JSON-LD Structure', 'detail' => $r['types'] ? implode( ', ', $r['types'] ) : 'None detected', 'how' => 'OK.' );
 		}
 		$dbg = defined( 'WP_DEBUG_DISPLAY' ) && WP_DEBUG_DISPLAY && defined( 'WP_DEBUG' ) && WP_DEBUG;
 		$checks[] = array( 'sev' => $dbg ? 'HIGH' : 'PASS', 'label' => '21. WP_DEBUG_DISPLAY', 'detail' => $dbg ? 'ON' : 'Off', 'how' => $dbg ? 'Step: Set WP_DEBUG_DISPLAY false.' : 'OK.' );
@@ -393,18 +512,22 @@ class Divio_Technical_SEO {
 
 	public static function output_schema() {
 		$s = get_option( 'divio_seo_settings', array() );
-		if ( ! empty( $s['auto_schema'] ) && ( is_front_page() || is_home() ) ) {
-			echo '<script type="application/ld+json">' . wp_json_encode( array( '@context' => 'https://schema.org', '@graph' => array( array( '@type' => 'WebSite', 'name' => get_bloginfo( 'name' ), 'url' => home_url( '/' ) ), array( '@type' => 'Organization', 'name' => get_bloginfo( 'name' ), 'url' => home_url( '/' ) ) ) ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . "</script>\n";
+		if ( empty( $s['auto_schema'] ) || is_admin() || is_feed() || is_preview() || is_paged() || is_404() || is_search() ) { return; }
+		if ( defined( 'WPSEO_VERSION' ) || defined( 'RANK_MATH_VERSION' ) || function_exists( 'YoastSEO' ) || function_exists( 'rank_math' ) ) { return; }
+		$p = is_singular() ? get_queried_object() : null;
+		if ( is_singular() && ( ! ( $p instanceof WP_Post ) || 'publish' !== $p->post_status || '' !== $p->post_password ) ) { return; }
+		$name = Divio_Schema::text( get_bloginfo( 'name' ) );
+		if ( is_front_page() && '' !== $name ) {
+			Divio_Schema::emit( array( '@graph' => array( array( '@type' => 'WebSite', 'name' => $name, 'url' => home_url( '/' ) ), array( '@type' => 'Organization', 'name' => $name, 'url' => home_url( '/' ) ) ) ) );
+			return;
 		}
-		if ( is_singular() && ! empty( $s['auto_schema'] ) && ( $p = get_post( get_queried_object_id() ) ) ) {
-			$au = get_userdata( (int) $p->post_author );
-			echo '<script type="application/ld+json">' . wp_json_encode( array( '@context' => 'https://schema.org', '@type' => 'Article', 'headline' => $p->post_title, 'datePublished' => get_the_date( 'c', $p ), 'dateModified' => get_the_modified_date( 'c', $p ), 'author' => array( '@type' => 'Person', 'name' => $au ? $au->display_name : get_bloginfo( 'name' ) ) ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . "</script>\n";
-		}
-		if ( is_singular() && is_array( $faqs = get_post_meta( get_queried_object_id(), '_divio_faq_items', true ) ) && $faqs ) {
-			$ent = array();
-			foreach ( $faqs as $f ) { if ( ! empty( $f['q'] ) && ! empty( $f['a'] ) ) { $ent[] = array( '@type' => 'Question', 'name' => wp_strip_all_tags( $f['q'] ), 'acceptedAnswer' => array( '@type' => 'Answer', 'text' => wp_strip_all_tags( $f['a'] ) ) ); } }
-			if ( $ent ) { echo '<script type="application/ld+json">' . wp_json_encode( array( '@context' => 'https://schema.org', '@type' => 'FAQPage', 'mainEntity' => $ent ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . "</script>\n"; }
-		}
+		if ( ! is_singular( 'post' ) || ! $p || 'post' !== $p->post_type ) { return; }
+		$title = Divio_Schema::text( $p->post_title ); $url = get_permalink( $p );
+		if ( '' === $title || ! $url || ( false !== stripos( $p->post_content, 'ld+json' ) && array_intersect( Divio_Schema::ARTICLES, Divio_Schema::inspect( $p->post_content )['types'] ) ) ) { return; }
+		$art = array( '@type' => 'Article', '@id' => $url . '#article', 'mainEntityOfPage' => $url, 'headline' => $title, 'datePublished' => get_the_date( 'c', $p ), 'dateModified' => get_the_modified_date( 'c', $p ) );
+		if ( ( $au = get_userdata( (int) $p->post_author ) ) && '' !== ( $bn = Divio_Schema::text( $au->display_name ) ) ) { $art['author'] = array( '@type' => 'Person', 'name' => $bn ); }
+		if ( $img = get_the_post_thumbnail_url( $p, 'full' ) ) { $art['image'] = $img; }
+		Divio_Schema::emit( $art );
 	}
 }
 
@@ -436,7 +559,7 @@ class Divio_AI_Questions {
 			}
 		}
 		$reddit_q = array(); $main_q = $seeds[0] ?? get_bloginfo( 'name' );
-		$red = wp_remote_get( 'https://www.reddit.com/search.json?q=' . rawurlencode( $main_q ) . '&sort=relevance&limit=20', array( 'timeout' => 7, 'user-agent' => 'WordPress/SEODivio-1.9 (+' . home_url() . ')' ) );
+		$red = wp_remote_get( 'https://www.reddit.com/search.json?q=' . rawurlencode( $main_q ) . '&sort=relevance&limit=20', array( 'timeout' => 7, 'user-agent' => 'WordPress/SEODivio-2.0 (+' . home_url() . ')' ) );
 		if ( ! is_wp_error( $red ) && 200 === (int) wp_remote_retrieve_response_code( $red ) ) {
 			foreach ( ( json_decode( (string) wp_remote_retrieve_body( $red ), true )['data']['children'] ?? array() ) as $ch ) {
 				$t = trim( (string) ( $ch['data']['title'] ?? '' ) ); if ( $t && preg_match( '/\?$|^(how|what|why|when|where|which|can|does|is|should|best)\b/i', $t ) ) { $reddit_q[] = array( 'q' => $t, 'sub' => 'r/' . ( $ch['data']['subreddit'] ?? '' ), 'url' => 'https://www.reddit.com' . ( $ch['data']['permalink'] ?? '' ) ); }
@@ -446,7 +569,7 @@ class Divio_AI_Questions {
 		$out = array( 'seeds' => $seeds, 'sc' => $sc_ext['questions'], 'wins' => $sc_ext['quick_wins'], 'suggest' => array_slice( array_values( $suggest ), 0, 30 ), 'reddit' => array_slice( $reddit_q, 0, 12 ) );
 		set_transient( $ck, $out, 6 * HOUR_IN_SECONDS ); return $out;
 	}
-	public static function readiness( WP_Post $post, string $html ): array {
+	public static function readiness( WP_Post $post, string $html, ?array $schema = null ): array {
 		$score = 0; $notes = array(); $txt = strtolower( wp_strip_all_tags( $html ) );
 		if ( preg_match( '/<h[23][^>]*>[^<]*(\?|^(how|what|why|when|best|which)\b)/im', $html ) ) { $score += 20; } else { $notes[] = 'AI CITATION: Rewrite main H2/H3 subheadings as clear user questions.'; }
 		$concise = false;
@@ -455,8 +578,10 @@ class Divio_AI_Questions {
 		if ( preg_match( '/<(ul|ol|table)\b/i', $html ) ) { $score += 20; } else { $notes[] = 'AI CITATION: Add a bulleted summary list or comparison table.'; }
 		$fan = 0; foreach ( array( '/\b(cost|price|pricing|fee|free)\b/', '/\b(pros|cons|advantage|limitation)\b/', '/\b(step|how to|setup|install)\b/', '/\b(vs|versus|compare|alternative)\b/' ) as $pat ) { if ( preg_match( $pat, $txt ) ) { ++$fan; } }
 		if ( $fan >= 2 ) { $score += 20; } else { $notes[] = 'QUERY FAN-OUT: Add sections for pricing/cost, pros & cons, steps, or comparisons.'; }
-		$faqs = get_post_meta( $post->ID, '_divio_faq_items', true );
-		if ( ( is_array( $faqs ) && $faqs ) || false !== strpos( $html, 'application/ld+json' ) ) { $score += 10; } else { $notes[] = 'SCHEMA: Add an FAQ block at the bottom of the page.'; }
+		if ( $schema && empty( $schema['read'] ) ) { $notes[] = 'SCHEMA: Live HTML loopback unavailable; verify JSON-LD via Google Rich Results Test.'; }
+		elseif ( $schema && ! empty( $schema['issues'] ) ) { $notes[] = 'SCHEMA: ' . implode( ' | ', $schema['issues'] ); }
+		elseif ( $schema && ! empty( $schema['types'] ) ) { $score += 10; }
+		else { $notes[] = 'SCHEMA: Add Article / FAQPage schema matching visible page content.'; }
 		if ( floor( ( time() - strtotime( $post->post_modified_gmt ) ) / DAY_IN_SECONDS ) <= 180 ) { $score += 10; } else { $notes[] = 'FRESHNESS: Update facts, screenshots & examples (>180 days old).'; }
 		return array( 'score' => min( 100, $score ), 'notes' => $notes );
 	}
@@ -479,16 +604,11 @@ class Divio_Gemini {
 }
 
 class Divio_Auditors {
+	const JOB = 'divio_audit_run'; const LOCK = 'divio_audit_worker'; const EXPIRY = 2 * HOUR_IN_SECONDS;
+
 	public static function public_post_types(): array {
 		$pts  = get_post_types( array( 'public' => true ), 'names' );
-		$skip = array(
-			'attachment', 'revision', 'nav_menu_item', 'custom_css', 'customize_changeset',
-			'wp_block', 'wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation',
-			'elementor_library', 'elementor-hf', 'elementor_snippet', 'elementor_font', 'elementor_icons', 'e-floating-buttons',
-			'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout',
-			'fl-builder-template', 'fl-theme-layout', 'bricks_template', 'kadence_element', 'ct_template', 'gp_elements',
-			'generateblocks_reusable_block', 'popup', 'popup_theme', 'tcb_lightbox', 'wpcf7_contact_form', 'acf-field-group', 'acf-field',
-		);
+		$skip = array( 'attachment', 'revision', 'nav_menu_item', 'custom_css', 'customize_changeset', 'wp_block', 'wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation', 'elementor_library', 'elementor-hf', 'elementor_snippet', 'elementor_font', 'elementor_icons', 'e-floating-buttons', 'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'fl-builder-template', 'fl-theme-layout', 'bricks_template', 'kadence_element', 'ct_template', 'gp_elements', 'generateblocks_reusable_block', 'popup', 'popup_theme', 'tcb_lightbox', 'wpcf7_contact_form', 'acf-field-group', 'acf-field' );
 		$yoast = get_option( 'wpseo_titles', array() ); $rm = get_option( 'rank-math-options-titles', array() ); $out = array();
 		foreach ( $pts as $pt ) {
 			if ( in_array( $pt, $skip, true ) ) { continue; }
@@ -500,8 +620,7 @@ class Divio_Auditors {
 	}
 
 	public static function is_post_noindex( int $pid ): bool {
-		if ( '1' === get_post_meta( $pid, '_divio_noindex', true ) ) { return true; }
-		if ( '1' === (string) get_post_meta( $pid, '_yoast_wpseo_meta-robots-noindex', true ) ) { return true; }
+		if ( '1' === get_post_meta( $pid, '_divio_noindex', true ) || '1' === (string) get_post_meta( $pid, '_yoast_wpseo_meta-robots-noindex', true ) ) { return true; }
 		$rm = get_post_meta( $pid, 'rank_math_robots', true ); if ( is_array( $rm ) && in_array( 'noindex', $rm, true ) ) { return true; }
 		return '1' === (string) get_post_meta( $pid, '_aioseo_robots_noindex', true );
 	}
@@ -512,7 +631,11 @@ class Divio_Auditors {
 			$w = $el['widgetType'] ?? ''; $s = $el['settings'] ?? array();
 			if ( 'heading' === $w && ! empty( $s['title'] ) ) { $t = in_array( $s['header_size'] ?? '', array( 'h1','h2','h3','h4','h5','h6' ), true ) ? $s['header_size'] : 'h2'; $html .= "<{$t}>" . $s['title'] . "</{$t}>\n"; }
 			elseif ( 'text-editor' === $w && ! empty( $s['editor'] ) ) { $html .= ( false === strpos( $s['editor'], '<p' ) ? wpautop( $s['editor'] ) : $s['editor'] ) . "\n"; }
-			elseif ( in_array( $w, array( 'icon-box', 'image-box' ), true ) ) { if ( ! empty( $s['title_text'] ) ) { $html .= '<h3>' . $s['title_text'] . '</h3>'; } if ( ! empty( $s['description_text'] ) ) { $html .= '<p>' . $s['description_text'] . '</p>'; } }
+			elseif ( in_array( $w, array( 'icon-box', 'image-box', 'call-to-action' ), true ) ) {
+				foreach ( array( 'title_text', 'title' ) as $tk ) { if ( ! empty( $s[ $tk ] ) ) { $html .= '<h3>' . $s[ $tk ] . '</h3>'; } }
+				foreach ( array( 'description_text', 'description' ) as $dk ) { if ( ! empty( $s[ $dk ] ) ) { $html .= wpautop( $s[ $dk ] ); } }
+			} elseif ( 'testimonial' === $w && ! empty( $s['testimonial_content'] ) ) { $html .= wpautop( $s['testimonial_content'] ); }
+			elseif ( 'blockquote' === $w && ! empty( $s['blockquote_content'] ) ) { $html .= wpautop( $s['blockquote_content'] ); }
 			elseif ( in_array( $w, array( 'accordion', 'toggle', 'tabs' ), true ) && ! empty( $s['tabs'] ) && is_array( $s['tabs'] ) ) {
 				foreach ( $s['tabs'] as $tb ) { if ( ! empty( $tb['tab_title'] ) ) { $html .= '<h3>' . $tb['tab_title'] . '</h3>'; } if ( ! empty( $tb['tab_content'] ) ) { $html .= wpautop( $tb['tab_content'] ); } }
 			} elseif ( 'image' === $w && ! empty( $s['image']['url'] ) ) { $html .= '<img src="' . esc_url( $s['image']['url'] ) . '" alt="' . esc_attr( $s['image']['alt'] ?? '' ) . '">'; }
@@ -523,103 +646,152 @@ class Divio_Auditors {
 		return $html;
 	}
 
-	/**
-	 * Extracts the REAL full page HTML (Elementor JSON -> Blocks/Shortcodes/wpautop -> Live Rendered Page Fallback).
-	 */
-	public static function get_real_html( WP_Post $post ): string {
-		$el_raw = get_post_meta( $post->ID, '_elementor_data', true );
-		$html   = '';
-		if ( is_string( $el_raw ) && '' !== $el_raw ) {
-			$el_arr = json_decode( $el_raw, true );
-			if ( is_array( $el_arr ) && $el_arr ) { $html = self::extract_elementor_nodes( $el_arr ); }
+	private static function rendered_html( WP_Post $post ): string {
+		$url = get_permalink( $post );
+		if ( ! $url || wp_parse_url( $url, PHP_URL_HOST ) !== wp_parse_url( home_url(), PHP_URL_HOST ) ) { return ''; }
+		$res = wp_remote_get( $url, array( 'timeout' => 7, 'redirection' => 3, 'limit_response_size' => 3 * MB_IN_BYTES ) );
+		if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) ) { return ''; }
+		$body = (string) wp_remote_retrieve_body( $res ); $mime = (string) wp_remote_retrieve_header( $res, 'content-type' );
+		return ( $mime && ! preg_match( '~^(text/html|application/xhtml\+xml)\b~i', $mime ) ) ? '' : $body;
+	}
+
+	public static function get_real_html( WP_Post $post, ?array &$schema = null, bool $allow_http = true ): string {
+		static $cache = array(); $key = get_current_blog_id() . ':' . $post->ID . ':' . ( $allow_http ? '1' : '0' );
+		if ( isset( $cache[ $key ] ) ) { $schema = $cache[ $key ][1]; return $cache[ $key ][0]; }
+		$el_raw = get_post_meta( $post->ID, '_elementor_data', true ); $html = '';
+		if ( is_string( $el_raw ) && '' !== $el_raw && is_array( $el_arr = json_decode( $el_raw, true ) ) && $el_arr ) {
+			$html = self::extract_elementor_nodes( $el_arr );
 		}
 		if ( '' === trim( wp_strip_all_tags( $html ) ) ) {
-			$raw  = function_exists( 'do_blocks' ) ? do_blocks( (string) $post->post_content ) : (string) $post->post_content;
-			$raw  = do_shortcode( $raw );
+			$raw = function_exists( 'do_blocks' ) ? do_blocks( (string) $post->post_content ) : (string) $post->post_content;
+			$raw = do_shortcode( $raw );
 			$html = ( false === strpos( $raw, '<p' ) ) ? wpautop( $raw ) : $raw;
 		}
-		if ( str_word_count( wp_strip_all_tags( $html ) ) < 60 ) {
-			$res = wp_remote_get( get_permalink( $post->ID ), array( 'timeout' => 6 ) );
-			if ( ! is_wp_error( $res ) && 200 === (int) wp_remote_retrieve_response_code( $res ) ) {
-				$body = (string) wp_remote_retrieve_body( $res );
-				if ( preg_match( '/<(main|article)[^>]*>(.*?)<\/\1>/is', $body, $m ) ) { $body = $m[2]; }
-				elseif ( preg_match( '/<body[^>]*>(.*?)<\/body>/is', $body, $m ) ) { $body = $m[1]; }
-				$body = preg_replace( '#<(header|footer|nav|aside|script|style|noscript)[^>]*>.*?</\1>#is', '', $body );
-				if ( str_word_count( wp_strip_all_tags( $body ) ) > str_word_count( wp_strip_all_tags( $html ) ) ) { $html = $body; }
-			}
+		$short = str_word_count( wp_strip_all_tags( $html ) ) < 60; $body = '';
+		if ( $allow_http && ( $short || func_num_args() > 1 ) ) {
+			$body = self::rendered_html( $post );
+			$schema = $body ? Divio_Schema::inspect( $body ) : array( 'read' => false, 'og' => false, 'types' => array(), 'has_faq' => false, 'issues' => array(), 'scripts' => 0 );
 		}
+		if ( $short && '' !== $body ) {
+			if ( preg_match( '/<(main|article)[^>]*>(.*?)<\/\1>/is', $body, $m ) ) { $body = $m[2]; }
+			elseif ( preg_match( '/<body[^>]*>(.*?)<\/body>/is', $body, $m ) ) { $body = $m[1]; }
+			$body = preg_replace( '#<(header|footer|nav|aside|script|style|noscript)[^>]*>.*?</\1>#is', '', $body );
+			if ( str_word_count( wp_strip_all_tags( $body ) ) > str_word_count( wp_strip_all_tags( $html ) ) ) { $html = $body; }
+		}
+		if ( count( $cache ) < 40 ) { $cache[ $key ] = array( $html, $schema ); }
 		return $html;
 	}
 
+	private static function lock(): bool {
+		$until = (int) get_option( self::LOCK, 0 ); if ( $until > time() ) { return false; }
+		if ( $until ) { delete_option( self::LOCK ); }
+		return add_option( self::LOCK, time() + 15 * MINUTE_IN_SECONDS, '', false );
+	}
+	private static function discard(): bool {
+		global $wpdb; $job = get_option( self::JOB, array() );
+		if ( isset( $job['token'], $job['offset'] ) ) { wp_clear_scheduled_hook( 'divio_continue_audit', array( $job['token'], $job['offset'] ) ); }
+		delete_option( self::JOB );
+		return false !== $wpdb->query( 'DELETE FROM ' . Divio_DB::stage() );
+	}
+	public static function cleanup( string $token = '', bool $expired_only = true ): bool {
+		if ( ! self::lock() ) { return false; }
+		try {
+			$job = get_option( self::JOB, array() );
+			if ( $expired_only && $job && ( $job['expires'] ?? 0 ) > time() ) { return false; }
+			if ( ! $expired_only && ( ! $token || $token !== ( $job['token'] ?? '' ) ) ) { return false; }
+			return self::discard();
+		} finally { delete_option( self::LOCK ); }
+	}
+	public static function reset_traffic(): bool { return delete_option( 'divio_ai_log' ) || false === get_option( 'divio_ai_log', false ); }
+	private static function stop( string $msg, bool $discard = true ): array { if ( $discard ) { self::discard(); } return array( 'finished' => true, 'error' => $msg ); }
+
+	private static function sitemap_xml( string $url ) {
+		if ( ! function_exists( 'simplexml_load_string' ) || wp_parse_url( $url, PHP_URL_HOST ) !== wp_parse_url( home_url(), PHP_URL_HOST ) ) { return false; }
+		$res = wp_remote_get( $url, array( 'timeout' => 8, 'redirection' => 2 ) );
+		if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) ) { return false; }
+		$xml = simplexml_load_string( wp_remote_retrieve_body( $res ), 'SimpleXMLElement', LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING );
+		return false === $xml ? false : $xml;
+	}
 	public static function fetch_sitemap_urls(): array {
-		if ( ! function_exists( 'simplexml_load_string' ) ) { return array(); }
-		$urls = array();
-		foreach ( array( '/sitemap_index.xml', '/wp-sitemap.xml', '/sitemap.xml' ) as $cand ) {
-			$res = wp_remote_get( home_url( $cand ), array( 'timeout' => 8 ) );
-			if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) ) { continue; }
-			libxml_use_internal_errors( true ); $xml = simplexml_load_string( (string) wp_remote_retrieve_body( $res ) ); libxml_clear_errors();
-			if ( ! $xml ) { continue; }
-			if ( isset( $xml->sitemap ) ) {
-				$cnt = 0;
-				foreach ( $xml->sitemap as $sm ) {
-					if ( ++$cnt > 12 ) { break; }
-					$su = (string) $sm->loc; if ( preg_match( '/(author|category|post_tag|taxonomy|elementor)/i', $su ) ) { continue; }
-					$sr = wp_remote_get( $su, array( 'timeout' => 8 ) );
-					if ( ! is_wp_error( $sr ) && 200 === (int) wp_remote_retrieve_response_code( $sr ) ) {
-						libxml_use_internal_errors( true ); $sxml = simplexml_load_string( (string) wp_remote_retrieve_body( $sr ) ); libxml_clear_errors();
-						if ( $sxml && isset( $sxml->url ) ) { foreach ( $sxml->url as $u ) { $urls[ Divio_SEO_Plugin::norm_url( (string) $u->loc ) ] = true; } }
-					}
+		foreach ( array( '/sitemap_index.xml', '/wp-sitemap.xml', '/sitemap.xml' ) as $path ) {
+			$root = self::sitemap_xml( home_url( $path ) );
+			if ( false === $root || ! in_array( $root->getName(), array( 'sitemapindex', 'urlset' ), true ) ) { continue; }
+			$urls = array(); $children = array();
+			if ( 'sitemapindex' === $root->getName() ) {
+				foreach ( $root->sitemap as $sm ) {
+					$url = trim( (string) $sm->loc );
+					if ( ! $url || preg_match( '~(?:^|/)(?:author|category|post_tag|wp-sitemap-(?:taxonomies|users)|elementor)[-_.]~i', (string) wp_parse_url( $url, PHP_URL_PATH ) ) ) { continue; }
+					$children[] = $url;
 				}
-			} elseif ( isset( $xml->url ) ) {
-				foreach ( $xml->url as $u ) { $urls[ Divio_SEO_Plugin::norm_url( (string) $u->loc ) ] = true; }
+			} else { $children[] = null; }
+			foreach ( array_slice( $children, 0, 15 ) as $child ) {
+				$map = null === $child ? $root : self::sitemap_xml( $child );
+				if ( false === $map || 'urlset' !== $map->getName() || empty( $map->url ) ) { continue; }
+				foreach ( $map->url as $u ) { $loc = trim( (string) $u->loc ); if ( wp_parse_url( $loc, PHP_URL_HOST ) ) { $urls[ Divio_SEO_Plugin::norm_url( $loc ) ] = true; } }
 			}
-			if ( ! empty( $urls ) ) { break; }
+			if ( $urls ) { return $urls; }
 		}
-		return $urls;
+		return array();
 	}
 
-	public static function run_batch( int $offset = 0, int $batch_size = 10 ): array {
-		$pts = self::public_post_types();
-		$query = new WP_Query( array( 'post_type' => $pts, 'post_status' => 'publish', 'posts_per_page' => $batch_size, 'offset' => $offset, 'orderby' => 'ID', 'order' => 'ASC' ) );
-		$total = (int) $query->found_posts; $posts = $query->posts;
+	public static function run_batch( int $offset = 0, int $batch_size = 10, string $token = '' ): array {
+		if ( ! self::lock() ) { return self::stop( 'An audit batch is already running.', false ); }
+		try { return self::work( $offset, max( 1, $batch_size ), $token ); } finally { delete_option( self::LOCK ); }
+	}
+
+	private static function work( int $offset, int $size, string $token ): array {
+		global $wpdb; $job = get_option( self::JOB, array() );
 		if ( 0 === $offset ) {
-			delete_option( 'divio_crawl_incoming' );
-			$sm_urls = self::fetch_sitemap_urls(); set_transient( 'divio_sitemap_urls', $sm_urls, 25 * MINUTE_IN_SECONDS );
-			Divio_DB::purge_non_sitemap_audits( $sm_urls );
+			self::discard(); // Always allow starting a fresh crawl cleanly.
+			$sm_urls = self::fetch_sitemap_urls(); // Empty fallback means audit public_post_types() without aborting.
+			$pts = self::public_post_types();
+			$ids = get_posts( array( 'post_type' => $pts, 'post_status' => 'publish', 'numberposts' => -1, 'fields' => 'ids', 'orderby' => 'ID', 'order' => 'ASC' ) );
+			if ( $wpdb->last_error || ! $ids ) { return self::stop( 'No published pages found.' ); }
 			$bank = array();
-			foreach ( get_posts( array( 'post_type' => $pts, 'post_status' => 'publish', 'posts_per_page' => 60 ) ) as $rp ) {
-				$w = str_word_count( strtolower( wp_strip_all_tags( self::get_real_html( $rp ) ) ), 1 ); $s = array();
+			foreach ( array_slice( $ids, -60 ) as $id ) {
+				if ( ! ( $rp = get_post( $id ) ) ) { continue; }
+				$w = str_word_count( strtolower( wp_strip_all_tags( self::get_real_html( $rp, $null_s, false ) ) ), 1 ); $s = array();
 				for ( $i = 0, $n = min( count( $w ) - 2, 200 ); $i < $n; $i++ ) { $s[ $w[ $i ] . ' ' . $w[ $i + 1 ] . ' ' . $w[ $i + 2 ] ] = true; }
-				$bank[ $rp->ID ] = $s;
+				$bank[ $id ] = $s;
 			}
-			set_transient( 'divio_shingle_bank', $bank, 20 * MINUTE_IN_SECONDS );
+			$job = array( 'token' => wp_generate_uuid4(), 'ids' => $ids, 'offset' => 0, 'count' => 0, 'incoming' => array(), 'urls' => $sm_urls, 'bank' => $bank );
+		} elseif ( ! $token || $token !== ( $job['token'] ?? '' ) || $offset !== ( $job['offset'] ?? -1 ) ) {
+			return self::stop( 'This audit link is out of date.', false );
+		} elseif ( ( $job['expires'] ?? 0 ) <= time() ) {
+			return self::stop( 'Unfinished audit expired. Please start a new crawl.' );
 		}
-		$sm_urls = get_transient( 'divio_sitemap_urls' ); if ( ! is_array( $sm_urls ) ) { $sm_urls = array(); }
-		$bank = get_transient( 'divio_shingle_bank' ) ?: array(); $set = get_option( 'divio_seo_settings', array() );
-		$incoming = get_option( 'divio_crawl_incoming', array() ); if ( ! is_array( $incoming ) ) { $incoming = array(); }
-
-		foreach ( $posts as $p ) {
-			if ( self::is_post_noindex( (int) $p->ID ) ) { continue; }
-			if ( ! empty( $sm_urls ) && empty( $sm_urls[ Divio_SEO_Plugin::norm_url( (string) get_permalink( $p->ID ) ) ] ) ) { continue; }
-			$html = self::get_real_html( $p );
-			$cn   = self::content_and_onpage( $p, $html, $incoming );
-			$sp   = self::spam_post( $p, $html, $bank, $set, $cn['ext_citations'] );
-			$pe   = self::paragraph_audit( $html );
-			$ai   = Divio_AI_Questions::readiness( $p, $html );
-			Divio_DB::save_audit( (int) $p->ID, $sp['risk'], max( 0, $cn['score'] - $pe['penalty'] ), $ai['score'], $cn['seo_title'], $cn['meta_desc'], $cn['out_int'], $sp['flags'], array_merge( $cn['flags'], $pe['summary'] ), $pe['edits'], array_unique( array_merge( $sp['recs'], $cn['recs'], $pe['recs'], $ai['notes'] ) ) );
+		$total = count( $job['ids'] ); $set = get_option( 'divio_seo_settings', array() ); $incoming = $job['incoming'];
+		foreach ( array_slice( $job['ids'], $offset, $size ) as $id ) {
+			$p = get_post( $id ); if ( ! $p || 'publish' !== $p->post_status || self::is_post_noindex( (int) $id ) ) { continue; }
+			if ( ! empty( $job['urls'] ) && empty( $job['urls'][ Divio_SEO_Plugin::norm_url( (string) get_permalink( $p ) ) ] ) ) { continue; }
+			$schema = null; $html = self::get_real_html( $p, $schema, true );
+			$cn = self::content_and_onpage( $p, $html, $incoming );
+			$sp = self::spam_post( $p, $html, $job['bank'], $set, $cn['ext_citations'] );
+			$pe = self::paragraph_audit( $html );
+			$ai = Divio_AI_Questions::readiness( $p, $html, $schema );
+			if ( ! Divio_DB::save_audit( (int) $p->ID, $sp['risk'], max( 0, $cn['score'] - $pe['penalty'] ), $ai['score'], $cn['seo_title'], $cn['meta_desc'], $cn['out_int'], $sp['flags'], array_merge( $cn['flags'], $pe['summary'] ), $pe['edits'], array_unique( array_merge( $sp['recs'], $cn['recs'], $pe['recs'], $ai['notes'] ) ) ) ) {
+				return self::stop( 'Could not save audit row to database.' );
+			}
+			++$job['count'];
 		}
-		wp_reset_postdata();
-		update_option( 'divio_crawl_incoming', $incoming, false ); $done = $offset + count( $posts );
-		if ( $done >= $total || empty( $posts ) ) {
-			self::finalize_site_architecture( $incoming ); update_option( 'divio_last_audit_time', current_time( 'mysql' ) ); delete_transient( 'divio_shingle_bank' );
-			return array( 'done' => $done, 'total' => $total, 'finished' => true );
+		wp_reset_postdata(); $done = min( $offset + $size, $total );
+		if ( $done < $total ) {
+			$job['offset'] = $done; $job['incoming'] = $incoming; $job['expires'] = time() + self::EXPIRY;
+			update_option( self::JOB, $job, false );
+			return array( 'done' => $done, 'total' => $total, 'finished' => false, 'next_offset' => $done, 'token' => $job['token'] );
 		}
-		return array( 'done' => $done, 'total' => $total, 'finished' => false, 'next_offset' => $done );
+		if ( ! $job['count'] ) { return self::stop( 'No eligible sitemap pages were found.' ); }
+		Divio_DB::update_incoming_counts( $incoming );
+		$arch = self::finalize_site_architecture();
+		if ( ! Divio_DB::publish( $job['count'] ) ) { return self::stop( 'Database error publishing report.' ); }
+		update_option( 'divio_site_architecture', $arch, false ); update_option( 'divio_last_audit_time', current_time( 'mysql' ), false );
+		$clean = self::discard();
+		if ( get_option( 'divio_reset_ai_after_audit', false ) ) { $clean = self::reset_traffic() && $clean; }
+		return array( 'done' => $done, 'total' => $total, 'audited' => $job['count'], 'finished' => true, 'clean' => $clean );
 	}
 
-	public static function finalize_site_architecture( array $incoming ) {
-		Divio_DB::update_incoming_counts( $incoming );
-		$audits = Divio_DB::get_audits( 2000 );
+	private static function finalize_site_architecture(): array {
+		$audits = Divio_DB::get_audits( 2000, 0, true ); if ( ! $audits ) { return array(); }
 		$titles = array(); $metas = array(); $topic_buckets = array(); $orphans = array();
 		$stop   = array( 'best', 'guide', 'how', 'what', 'why', 'with', 'for', 'the', 'and', '2025', '2026', '2027', 'your', 'from' );
 		foreach ( $audits as $a ) {
@@ -635,12 +807,12 @@ class Divio_Auditors {
 			$pool = get_posts( array( 'post_type' => self::public_post_types(), 'post_status' => 'publish', 'posts_per_page' => 50 ) );
 			foreach ( array_slice( $orphans, 0, 20 ) as $tid ) {
 				$tpost = get_post( $tid ); if ( ! $tpost ) { continue; }
-				$turl  = get_permalink( $tid ); $words = array_values( array_diff( str_word_count( strtolower( $tpost->post_title ), 1 ), $stop ) );
+				$turl = get_permalink( $tid ); $words = array_values( array_diff( str_word_count( strtolower( $tpost->post_title ), 1 ), $stop ) );
 				if ( count( $words ) < 2 ) { continue; }
 				$phrase = implode( ' ', array_slice( $words, 0, 2 ) );
 				foreach ( $pool as $src ) {
 					if ( (int) $src->ID === $tid ) { continue; }
-					$sh = self::get_real_html( $src );
+					$sh = self::get_real_html( $src, $null_s, false );
 					if ( false !== strpos( $sh, $turl ) ) { continue; }
 					if ( false !== stripos( wp_strip_all_tags( $sh ), $phrase ) ) {
 						$link_opps[] = array( 'source_id' => (int) $src->ID, 'target_id' => $tid, 'phrase' => $phrase, 'target_url' => $turl );
@@ -654,97 +826,76 @@ class Divio_Auditors {
 			$seen = array(); foreach ( $scp as $sp ) { if ( ( $sp['impressions'] ?? 0 ) > 0 ) { $seen[ Divio_SEO_Plugin::norm_url( (string) $sp['key'] ) ] = true; } }
 			foreach ( $audits as $a ) { $u = Divio_SEO_Plugin::norm_url( (string) get_permalink( $a->post_id ) ); if ( $u && empty( $seen[ $u ] ) ) { $dead[] = (int) $a->post_id; } }
 		}
-		update_option( 'divio_site_architecture', array(
-			'dup_titles'      => array_filter( $titles, function ( $x ) { return count( $x ) > 1; } ),
-			'dup_metas'       => array_filter( $metas, function ( $x ) { return count( $x ) > 1; } ),
-			'cannibalization' => array_filter( $topic_buckets, function ( $x ) { return count( $x ) > 1; } ),
-			'link_opps'       => $link_opps,
-			'dead_pages'      => array_slice( $dead, 0, 100 ),
-		), false );
+		return array( 'dup_titles' => array_filter( $titles, function ( $x ) { return count( $x ) > 1; } ), 'dup_metas' => array_filter( $metas, function ( $x ) { return count( $x ) > 1; } ), 'cannibalization' => array_filter( $topic_buckets, function ( $x ) { return count( $x ) > 1; } ), 'link_opps' => $link_opps, 'dead_pages' => array_slice( $dead, 0, 100 ) );
 	}
 
-	/**
-	 * Reads ALL paragraphs on the page (up to 35) and outputs a clear verdict/edit for every single one.
-	 */
 	public static function paragraph_audit( string $html ): array {
 		$edits = array(); $summary = array(); $recs = array(); $penalty = 0;
 		if ( ! $html || ! class_exists( 'DOMDocument' ) || ! class_exists( 'DOMXPath' ) ) { return array( 'penalty' => 0, 'edits' => array(), 'summary' => array(), 'recs' => array() ); }
-		$dom = new DOMDocument(); libxml_use_internal_errors( true );
-		$dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' . $html ); libxml_clear_errors();
-		$nodes = ( new DOMXPath( $dom ) )->query( '//h1|//h2|//h3|//h4|//p' );
+		$dom = new DOMDocument(); libxml_use_internal_errors( true ); $dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' . $html ); libxml_clear_errors();
+		$xp = new DOMXPath( $dom );
+		$nodes = $xp->query( '//h1|//h2|//h3|//h4|//p' );
+		$p_count = 0;
+		if ( $nodes ) { foreach ( $nodes as $n ) { if ( 'p' === strtolower( $n->nodeName ) && str_word_count( $n->textContent ) >= 4 ) { ++$p_count; } } }
+		// Fallback for Elementor/Divi pages using <div> or <li> instead of <p>.
+		if ( $p_count < 2 ) { $nodes = $xp->query( '//h1|//h2|//h3|//h4|//p|//li|//div[contains(@class,"elementor-widget-container") and not(.//p) and not(.//div)]' ); }
 		$p_idx = 0; $words_since_h = 0; $long_p = 0; $long_s = 0;
 		$fluff = array( 'in order to', 'it is important to note', 'at the end of the day', 'in today\'s digital world', 'needless to say', 'delve into', 'ever-evolving landscape', 'it\'s worth noting' );
-
 		if ( $nodes ) {
 			foreach ( $nodes as $n ) {
 				if ( in_array( strtolower( $n->nodeName ), array( 'h1', 'h2', 'h3', 'h4' ), true ) ) { $words_since_h = 0; continue; }
-				$txt = trim( preg_replace( '/\s+/', ' ', $n->textContent ) ); $wc = str_word_count( $txt ); if ( $wc < 4 ) { continue; }
+				$txt = trim( preg_replace( '/\s+/', ' ', $n->textContent ) ); $wc = str_word_count( $txt ); if ( $wc < 5 ) { continue; }
 				++$p_idx; if ( $p_idx > 35 ) { break; }
 				$words_since_h += $wc;
 				$snip = esc_html( Divio_SEO_Plugin::ssub( $txt, 0, 95 ) ) . ( Divio_SEO_Plugin::slen( $txt ) > 95 ? '...' : '' );
 				$sents = array_filter( preg_split( '/[.!?]+/', $txt ), function ( $x ) { return str_word_count( trim( $x ) ) > 0; } );
-				$scnt = max( 1, count( $sents ) ); $avg = round( $wc / $scnt );
-				$issues = array();
-
+				$avg = round( $wc / max( 1, count( $sents ) ) ); $issues = array();
 				if ( 1 === $p_idx && ( $wc < 20 || $wc > 80 ) ) { $issues[] = 'Rewrite opening into a 35-65w direct answer'; $penalty += 5; }
 				if ( $wc > 85 ) { ++$long_p; $penalty += 5; $issues[] = 'Wall of text -> Split into 2-3 short paragraphs (30-55w)'; }
-				elseif ( $wc < 15 && $p_idx > 1 ) { $issues[] = 'Very short fragment -> Merge with adjacent paragraph or add supporting detail'; }
+				elseif ( $wc < 15 && $p_idx > 1 ) { $issues[] = 'Short fragment -> Merge or expand with supporting detail'; }
 				if ( $avg > 22 ) { ++$long_s; $penalty += 4; $issues[] = "Long sentences (avg {$avg}w) -> Shorten below 18w"; }
 				foreach ( $fluff as $fl ) { if ( false !== stripos( $txt, $fl ) ) { $issues[] = "Remove generic phrase \"{$fl}\" & use real facts"; $penalty += 2; break; } }
 				if ( $words_since_h > 260 ) { $issues[] = 'Insert an H2/H3 heading before this paragraph (>260w gap)'; $words_since_h = 0; $penalty += 5; }
-
-				$status = $issues ? 'EDIT: ' . implode( '; ', $issues ) : 'OK (Clean & readable)';
-				$edits[] = "Para #{$p_idx} ({$wc}w, avg {$avg}w/sent): \"{$snip}\" -> {$status}";
+				$edits[] = "Para #{$p_idx} ({$wc}w, avg {$avg}w/sent): \"{$snip}\" -> " . ( $issues ? 'EDIT: ' . implode( '; ', $issues ) : 'OK (Clean & readable)' );
 			}
 		}
-		if ( 0 === $p_idx ) { $edits[] = 'NO PARAGRAPHS FOUND: Add structured <p> paragraphs (35-65 words each) with H2 headings.'; $penalty += 15; }
+		if ( 0 === $p_idx ) { $edits[] = 'NO PARAGRAPHS FOUND: Add structured <p> paragraphs (35-65w) with H2 headings.'; $penalty += 15; }
 		if ( $long_p ) { $summary[] = "{$long_p} dense paragraph(s) >85w"; $recs[] = 'PARAGRAPHS: Split flagged walls of text into 2-3 short sentences.'; }
 		if ( $long_s ) { $summary[] = "{$long_s} complex sentence paragraph(s)"; $recs[] = 'READABILITY: Shorten sentences under 18 words.'; }
 		return array( 'penalty' => min( 25, $penalty ), 'edits' => $edits, 'summary' => $summary, 'recs' => $recs );
 	}
 
 	public static function content_and_onpage( WP_Post $post, string $html, array &$incoming ): array {
-		$score = 100; $flags = array(); $recs = array();
-		$plain = wp_strip_all_tags( $html ); $wc = str_word_count( $plain );
-		$days  = (int) floor( ( time() - strtotime( $post->post_modified_gmt ) ) / DAY_IN_SECONDS );
+		$score = 100; $flags = array(); $recs = array(); $plain = wp_strip_all_tags( $html ); $wc = str_word_count( $plain );
+		$days = (int) floor( ( time() - strtotime( $post->post_modified_gmt ) ) / DAY_IN_SECONDS );
 		if ( $days > 365 ) { $score -= 15; $flags[] = "Stale ({$days}d old)"; $recs[] = 'REAL FRESHNESS: Update outdated statistics, tools & screenshots.'; }
 		elseif ( $days > 180 ) { $score -= 8; $flags[] = "Aging ({$days}d old)"; }
-		if ( preg_match_all( '/\b(2020|2021|2022|2023|2024|2025)\b/', $post->post_title . ' ' . $plain, $ym ) ) {
-			$yrs = implode( ', ', array_unique( $ym[1] ) ); $flags[] = "Outdated year ({$yrs})"; $recs[] = "FRESHNESS: Check mentions of {$yrs} and update facts for 2026/2027.";
-		}
-		if ( $wc < 300 ) { $score -= 20; $flags[] = "Thin ({$wc}w)"; $recs[] = 'DEPTH: Expand from ' . $wc . ' words to 600+ helpful words.'; }
-
+		if ( preg_match_all( '/\b(2020|2021|2022|2023|2024|2025)\b/', $post->post_title . ' ' . $plain, $ym ) ) { $yrs = implode( ', ', array_unique( $ym[1] ) ); $flags[] = "Outdated year ({$yrs})"; $recs[] = "FRESHNESS: Update facts mentioning {$yrs} for 2026/2027."; }
+		if ( $wc < 300 ) { $score -= 20; $flags[] = "Thin ({$wc}w)"; $recs[] = "DEPTH: Expand from {$wc} words to 600+ helpful words."; }
 		$yt = get_post_meta( $post->ID, '_yoast_wpseo_title', true ); $rmt = get_post_meta( $post->ID, 'rank_math_title', true );
 		$yd = get_post_meta( $post->ID, '_yoast_wpseo_metadesc', true ); $rmd = get_post_meta( $post->ID, 'rank_math_description', true );
 		$seo_title = ( is_string( $yt ) && $yt ) ? $yt : ( ( is_string( $rmt ) && $rmt ) ? $rmt : (string) $post->post_title );
 		$meta_desc = ( is_string( $yd ) && $yd ) ? $yd : ( ( is_string( $rmd ) && $rmd ) ? $rmd : (string) $post->post_excerpt );
 		$tlen = Divio_SEO_Plugin::slen( trim( $seo_title ) ); $dlen = Divio_SEO_Plugin::slen( trim( $meta_desc ) );
-		if ( $tlen < 25 || $tlen > 65 ) { $score -= 8; $flags[] = "Title ({$tlen}c)"; $recs[] = "SEO TITLE: Current title is {$tlen} chars. Rewrite to 35-60 chars."; }
+		if ( $tlen < 25 || $tlen > 65 ) { $score -= 8; $flags[] = "Title ({$tlen}c)"; $recs[] = "SEO TITLE: Rewrite {$tlen}-char title to 35-60 chars."; }
 		if ( 0 === $dlen ) { $score -= 10; $flags[] = 'Missing Meta Desc'; $recs[] = 'META DESCRIPTION: Write a 125-155 char summary.'; }
-		elseif ( $dlen < 100 || $dlen > 165 ) { $score -= 5; $flags[] = "Meta Desc ({$dlen}c)"; $recs[] = "META DESCRIPTION: Current length is {$dlen} chars. Adjust to 125-155 chars."; }
-
+		elseif ( $dlen < 100 || $dlen > 165 ) { $score -= 5; $flags[] = "Meta Desc ({$dlen}c)"; $recs[] = "META DESCRIPTION: Adjust {$dlen}-char meta to 125-155 chars."; }
 		$slug = (string) $post->post_name;
-		if ( strlen( $slug ) > 65 || false !== strpos( $slug, '_' ) || preg_match( '/[A-Z]/', $slug ) ) { $score -= 5; $flags[] = "Slug (/{$slug}/)"; $recs[] = 'URL SLUG: Shorten (<60 chars, lowercase, hyphens) & 301-redirect old URL.'; }
+		if ( strlen( $slug ) > 65 || false !== strpos( $slug, '_' ) || preg_match( '/[A-Z]/', $slug ) ) { $score -= 5; $flags[] = "Slug (/{$slug}/)"; $recs[] = 'URL SLUG: Keep short (<60c), lowercase, hyphenated.'; }
 		if ( preg_match( '/<h1\b/i', $html ) ) { $score -= 8; $flags[] = 'Extra <h1> in body'; $recs[] = 'HEADINGS: Change extra body <h1> tags to <h2>.'; }
 		if ( ! preg_match( '/<h2\b/i', $html ) && $wc > 300 ) { $score -= 10; $flags[] = 'No <h2> subheadings'; $recs[] = 'HEADINGS: Break text into <h2> sections every 200-250 words.'; }
-		if ( preg_match( '/<h4\b/i', $html ) && ! preg_match( '/<h3\b/i', $html ) ) { $score -= 5; $flags[] = 'Heading skip (H4 without H3)'; $recs[] = 'HEADINGS: Use H2 -> H3 -> H4 without skipping levels.'; }
-
+		if ( preg_match( '/<h4\b/i', $html ) && ! preg_match( '/<h3\b/i', $html ) ) { $score -= 5; $flags[] = 'Heading skip (H4 without H3)'; $recs[] = 'HEADINGS: Use H2 -> H3 -> H4 without skipping.'; }
 		$au = get_userdata( (int) $post->post_author );
 		if ( $au && ( in_array( strtolower( $au->user_login ), array( 'admin', 'administrator', 'user', 'editor' ), true ) || empty( trim( (string) get_user_meta( $au->ID, 'description', true ) ) ) ) ) {
 			$score -= 8; $flags[] = 'Weak E-E-A-T Author (' . $au->user_login . ')'; $recs[] = 'E-E-A-T AUTHOR: Switch author from "' . $au->user_login . '" to a named author + Biographical Info.';
 		}
-		if ( $wc > 350 && ! preg_match( '/(\d+%|\$\d+|tested|benchmark|screenshot|case study|our experience|step 1)/i', $plain ) ) {
-			$flags[] = 'Low Experience signals'; $recs[] = 'E-E-A-T EXPERIENCE: Add real test numbers, screenshots, or first-hand observations.';
-		}
-
+		if ( $wc > 350 && ! preg_match( '/(\d+%|\$\d+|tested|benchmark|screenshot|case study|our experience|step 1)/i', $plain ) ) { $flags[] = 'Low Experience signals'; $recs[] = 'E-E-A-T EXPERIENCE: Add test numbers, screenshots, or first-hand observations.'; }
 		$miss_alt = 0; $non_webp = 0; $lazy_first = false; $int_cnt = 0; $broken_int = 0; $ext_cit = 0; $host = wp_parse_url( home_url(), PHP_URL_HOST );
 		if ( $html && class_exists( 'DOMDocument' ) ) {
-			$dom = new DOMDocument(); libxml_use_internal_errors( true );
-			$dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' . $html ); libxml_clear_errors();
+			$dom = new DOMDocument(); libxml_use_internal_errors( true ); $dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' . $html ); libxml_clear_errors();
 			$img_i = 0;
 			foreach ( $dom->getElementsByTagName( 'img' ) as $img ) {
-				++$img_i;
-				if ( 1 === $img_i && 'lazy' === strtolower( $img->getAttribute( 'loading' ) ) ) { $lazy_first = true; }
+				++$img_i; if ( 1 === $img_i && 'lazy' === strtolower( $img->getAttribute( 'loading' ) ) ) { $lazy_first = true; }
 				if ( '' === trim( $img->getAttribute( 'alt' ) ) ) { ++$miss_alt; }
 				if ( preg_match( '/\.(jpe?g|png)(\?|$)/i', $img->getAttribute( 'src' ) ) ) { ++$non_webp; }
 			}
@@ -758,31 +909,26 @@ class Divio_Auditors {
 			}
 		}
 		if ( $lazy_first ) { $score -= 5; $flags[] = 'First image has loading="lazy"'; $recs[] = 'LCP SPEED: Remove loading="lazy" from top image & add fetchpriority="high".'; }
-		if ( $miss_alt ) { $score -= min( 15, $miss_alt * 4 ); $flags[] = "{$miss_alt} img missing ALT"; $recs[] = "IMAGES: Add descriptive ALT text to {$miss_alt} image(s)."; }
+		if ( $miss_alt ) { $score -= min( 15, $miss_alt * 4 ); $flags[] = "{$miss_alt} img missing ALT"; $recs[] = "IMAGES: Add ALT text to {$miss_alt} image(s)."; }
 		if ( $non_webp ) { $score -= 5; $flags[] = "{$non_webp} non-WebP img"; $recs[] = "SPEED: Convert {$non_webp} JPG/PNG image(s) to WebP/AVIF."; }
-		if ( $broken_int ) { $score -= 15; $flags[] = "{$broken_int} broken internal link(s)"; $recs[] = "BROKEN LINKS: Fix {$broken_int} link(s) to unpublished/deleted pages."; }
+		if ( $broken_int ) { $score -= 15; $flags[] = "{$broken_int} broken internal link(s)"; $recs[] = "BROKEN LINKS: Fix {$broken_int} dead internal link(s)."; }
 		if ( 0 === $int_cnt ) { $score -= 10; $flags[] = 'Zero internal links'; $recs[] = 'INTERNAL LINKS: Add 2-4 contextual internal links.'; }
 		if ( 0 === $ext_cit && $wc > 400 ) { $flags[] = 'Zero external citations'; $recs[] = 'E-E-A-T CITATIONS: Cite 1-3 authoritative primary sources.'; }
-
 		return array( 'score' => max( 0, $score ), 'flags' => $flags, 'recs' => $recs, 'seo_title' => $seo_title, 'meta_desc' => $meta_desc, 'out_int' => $int_cnt, 'ext_citations' => $ext_cit );
 	}
 
 	public static function spam_post( WP_Post $post, string $html, array $shingles, array $set, int $ext_cit = 0 ): array {
-		$risk = 0; $flags = array(); $recs = array();
-		$txt  = trim( preg_replace( '/\s+/', ' ', wp_strip_all_tags( $html ) ) ); $wc = str_word_count( $txt );
+		$risk = 0; $flags = array(); $recs = array(); $txt = trim( preg_replace( '/\s+/', ' ', wp_strip_all_tags( $html ) ) ); $wc = str_word_count( $txt );
 		$thin = ! empty( $set['thin_word_limit'] ) ? absint( $set['thin_word_limit'] ) : 250;
-		if ( $wc < $thin ) { $risk += 25; $flags[] = "Thin/Scaled ({$wc}w)"; $recs[] = 'SPAM GUARD: Expand beyond ' . $thin . ' words with unique value, or set noindex.'; }
-
+		if ( $wc < $thin ) { $risk += 25; $flags[] = "Thin/Scaled ({$wc}w)"; $recs[] = "SPAM GUARD: Expand beyond {$thin}w or set noindex."; }
 		$ai_cliches = array( 'delve into', 'tapestry', 'ever-evolving landscape', 'in today\'s fast-paced', 'testament to', 'navigate the complexities', 'unlock the power', 'game-changer', 'it is worth noting', 'comprehensive guide', 'in conclusion,', 'moreover,', 'furthermore,', 'crucial to note', 'in the realm of' );
-		$ai_hits = 0; $found_ai = array();
-		foreach ( $ai_cliches as $cl ) { if ( false !== stripos( $txt, $cl ) ) { ++$ai_hits; $found_ai[] = $cl; } }
+		$ai_hits = 0; $found_ai = array(); foreach ( $ai_cliches as $cl ) { if ( false !== stripos( $txt, $cl ) ) { ++$ai_hits; $found_ai[] = $cl; } }
 		$au = get_userdata( (int) $post->post_author );
-		$weak_author = $au && ( in_array( strtolower( $au->user_login ), array( 'admin', 'administrator', 'user' ), true ) || empty( trim( (string) get_user_meta( $au->ID, 'description', true ) ) ) );
-		if ( $ai_hits >= 3 || ( $ai_hits >= 1 && 0 === $ext_cit && $weak_author && $wc > 300 ) ) {
+		$weak = $au && ( in_array( strtolower( $au->user_login ), array( 'admin', 'administrator', 'user' ), true ) || empty( trim( (string) get_user_meta( $au->ID, 'description', true ) ) ) );
+		if ( $ai_hits >= 3 || ( $ai_hits >= 1 && 0 === $ext_cit && $weak && $wc > 300 ) ) {
 			$risk += ( $ai_hits >= 3 ? 30 : 20 ); $flags[] = 'Generic Unreviewed AI-Text (' . implode( ', ', array_slice( $found_ai, 0, 3 ) ) . ')';
-			$recs[] = 'HUMAN REVIEW: Rewrite AI clichés (' . implode( ', ', array_slice( $found_ai, 0, 3 ) ) . '), add testing/screenshots, cite sources & set named Author Bio.';
+			$recs[] = 'HUMAN REVIEW: Rewrite AI clichés, add testing/screenshots, cite sources & set named Author Bio.';
 		}
-
 		$my = $shingles[ $post->ID ] ?? array();
 		if ( count( $my ) > 20 ) {
 			$max = 0.0; $mid = 0;
@@ -799,13 +945,12 @@ class Divio_Auditors {
 				if ( strlen( $tk ) >= 4 && ! in_array( $tk, $stop, true ) && $c >= 8 && ( $c / $wc ) * 100 > 3.8 ) { $risk += 20; $flags[] = "Keyword Stuffing ({$tk})"; $recs[] = "KEYWORD STUFFING: Reduce '{$tk}' ({$c}x) to natural synonyms."; break; }
 			}
 		}
-		if ( preg_match( '/([A-Z][a-zA-Z]+,\s*){5,}[A-Z][a-zA-Z]+/', $txt ) ) { $risk += 20; $flags[] = 'City/Keyword list spam'; $recs[] = 'SPAM FIX: Replace city/keyword lists with natural prose.'; }
-		if ( preg_match( '/(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\b|font-size\s*:\s*0)/i', $html ) ) { $risk += 35; $flags[] = 'Hidden CSS text'; $recs[] = 'CRITICAL SPAM FIX: Delete hidden CSS elements (display:none/font-size:0).'; }
+		if ( preg_match( '/([A-Z][a-zA-Z]+,\s*){5,}[A-Z][a-zA-Z]+/', $txt ) ) { $risk += 20; $flags[] = 'City/Keyword list spam'; $recs[] = 'SPAM FIX: Replace city/keyword lists with prose.'; }
+		if ( preg_match( '/(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\b|font-size\s*:\s*0)/i', $html ) ) { $risk += 35; $flags[] = 'Hidden CSS text'; $recs[] = 'CRITICAL SPAM FIX: Delete hidden CSS elements.'; }
 		$pats = array_filter( array_map( 'trim', explode( ',', strtolower( $set['affiliate_patterns'] ?? '/go/,/out/,/ref/,?aff=,amzn.to,bit.ly' ) ) ) );
 		$host = wp_parse_url( home_url(), PHP_URL_HOST ); $ext = 0; $unm = 0;
 		if ( $html && class_exists( 'DOMDocument' ) ) {
-			$dom = new DOMDocument(); libxml_use_internal_errors( true );
-			$dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' . $html ); libxml_clear_errors();
+			$dom = new DOMDocument(); libxml_use_internal_errors( true ); $dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' . $html ); libxml_clear_errors();
 			foreach ( $dom->getElementsByTagName( 'a' ) as $a ) {
 				$h = trim( $a->getAttribute( 'href' ) ); $lh = wp_parse_url( $h, PHP_URL_HOST );
 				if ( $lh && $lh !== $host ) { ++$ext; $rel = strtolower( $a->getAttribute( 'rel' ) ); foreach ( $pats as $pt ) { if ( false !== strpos( strtolower( $h ), $pt ) && false === strpos( $rel, 'sponsored' ) && false === strpos( $rel, 'nofollow' ) ) { ++$unm; break; } } }
@@ -818,8 +963,7 @@ class Divio_Auditors {
 
 	public static function enforce_sponsored_links( string $content, string $pats_csv ): string {
 		$pats = array_filter( array_map( 'trim', explode( ',', strtolower( $pats_csv ) ) ) ); if ( ! $pats || ! class_exists( 'DOMDocument' ) ) { return $content; }
-		$host = wp_parse_url( home_url(), PHP_URL_HOST ); $dom = new DOMDocument(); libxml_use_internal_errors( true );
-		$dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8"><div id="divio-w">' . $content . '</div>' ); libxml_clear_errors();
+		$host = wp_parse_url( home_url(), PHP_URL_HOST ); $dom = new DOMDocument(); libxml_use_internal_errors( true ); $dom->loadHTML( '<meta http-equiv="Content-Type" content="text/html; charset=utf-8"><div id="divio-w">' . $content . '</div>' ); libxml_clear_errors();
 		$chg = false;
 		foreach ( $dom->getElementsByTagName( 'a' ) as $a ) {
 			$h = $a->getAttribute( 'href' ); $lh = wp_parse_url( $h, PHP_URL_HOST ); if ( ! $lh || $lh === $host ) { continue; }
@@ -833,13 +977,47 @@ class Divio_Auditors {
 class Divio_Link_Monitor {
 	public static function classify_url( string $url ): string {
 		$u = strtolower( $url );
-		if ( preg_match( '/(medium\.com|substack\.com|wordpress\.com|blogspot\.com|dev\.to|hashnode\.)/', $u ) ) { return 'web20'; }
+		if ( preg_match( '/(medium\.com|substack\.com|wordpress\.com|blogspot\.com|dev\.to|hashnode\.|telegra\.ph|tumblr\.com|sites\.google|notion\.site)/', $u ) ) { return 'web20'; }
 		if ( preg_match( '/(paragraph\.com|paragraph\.xyz|mirror\.xyz)/', $u ) ) { return 'web30'; }
-		if ( preg_match( '/(reddit\.com|quora\.com|youtube\.com|linkedin\.com|github\.com)/', $u ) ) { return 'parasite'; }
+		if ( preg_match( '/(producthunt|g2\.com|capterra|trustpilot|alternativeto|saashub|sourceforge|crunchbase|f6s\.com|indiehackers|betalist)/', $u ) ) { return 'directory'; }
+		if ( preg_match( '/(reddit\.com|quora\.com|youtube\.com|linkedin\.com|github\.com|news\.ycombinator)/', $u ) ) { return 'parasite'; }
 		return 'guest_post';
 	}
+
+	/**
+	 * Verified High-DA Free Backlink Platforms where anyone can sign up and publish articles/profiles/submissions today.
+	 */
+	public static function high_da_free_platforms(): array {
+		return array(
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Medium', 'da' => 95, 'rel' => 'Nofollow + AI Citation', 'url' => 'https://medium.com/new-story', 'how' => 'Publish a 600w+ original guide or case study and add 1 contextual link back to your site.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'LinkedIn Pulse Articles', 'da' => 99, 'rel' => 'Nofollow + Brand Entity', 'url' => 'https://www.linkedin.com/article/new/', 'how' => 'Publish a full LinkedIn Article (not just a feed post) with a source link in the body & author bio.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Substack', 'da' => 92, 'rel' => 'Nofollow / Newsletter', 'url' => 'https://substack.com/', 'how' => 'Create a free publication, publish your research/insights, and link to your main resource.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Dev.to', 'da' => 86, 'rel' => 'Dofollow Canonical + Links', 'url' => 'https://dev.to/new', 'how' => 'Great for SaaS/tech/WordPress: publish a tutorial and set the canonical_url or inline reference link.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Hashnode', 'da' => 82, 'rel' => 'Dofollow Canonical', 'url' => 'https://hashnode.com/', 'how' => 'Create a free dev/SaaS blog on Hashnode, publish technical how-tos, and link your site.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'WordPress.com', 'da' => 94, 'rel' => 'Contextual Link', 'url' => 'https://wordpress.com/start/', 'how' => 'Create a free niche micro-blog with 3-5 helpful posts linking naturally to your main site.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Blogger (Blogspot)', 'da' => 99, 'rel' => 'Contextual Link', 'url' => 'https://www.blogger.com/', 'how' => 'Publish niche articles on a free Blogger site; fast indexing in Google.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Google Sites', 'da' => 97, 'rel' => 'Profile / Resource Link', 'url' => 'https://sites.google.com/', 'how' => 'Build a clean 1-page brand/resource hub linking to your main website and social profiles.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'GitHub / Gist / Pages', 'da' => 96, 'rel' => 'Profile + Repo Links', 'url' => 'https://github.com/new', 'how' => 'Add your website to your GitHub profile, create useful open-source docs/READMEs with links.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Notion Public Pages', 'da' => 93, 'rel' => 'Resource Link', 'url' => 'https://www.notion.so/', 'how' => 'Publish a free public Notion checklist/template and share it with a link to your full guide.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Paragraph.com (Web 3.0)', 'da' => 75, 'rel' => 'Web 3.0 Article Link', 'url' => 'https://paragraph.com/', 'how' => 'Publish founder updates or essays on Web 3.0 with contextual links back to your site.' ),
+			array( 'cat' => 'Articles / Web 2.0', 'name' => 'Tumblr / Telegra.ph', 'da' => 98, 'rel' => 'Quick Post Link', 'url' => 'https://telegra.ph/', 'how' => 'Instant free article publishing (Telegra.ph needs zero signup; Tumblr great for micro-posts).' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'Product Hunt', 'da' => 91, 'rel' => 'Dofollow / High Authority', 'url' => 'https://www.producthunt.com/posts/new', 'how' => 'Launch your SaaS, WordPress plugin, or free tool to get a permanent high-DA backlink & traffic.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'AlternativeTo', 'da' => 82, 'rel' => 'High-Trust Citation', 'url' => 'https://alternativeto.net/manage-app/', 'how' => 'Submit your software/plugin as an alternative to major tools—ranks directly for "alternative" queries.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'SaaSHub', 'da' => 77, 'rel' => 'Dofollow / Directory', 'url' => 'https://www.saashub.com/submit', 'how' => 'Free SaaS listing with description, screenshots, and direct website link.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'SourceForge', 'da' => 94, 'rel' => 'High-DA Listing', 'url' => 'https://sourceforge.net/create/', 'how' => 'Submit your WordPress plugin/SaaS project for a permanent DA 94 software listing.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'Crunchbase', 'da' => 91, 'rel' => 'Brand Entity Link', 'url' => 'https://www.crunchbase.com/', 'how' => 'Create your free company/SaaS organization profile—Google uses Crunchbase for Knowledge Graph.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'Trustpilot / G2 / Capterra', 'da' => 93, 'rel' => 'Brand Trust & AI Signals', 'url' => 'https://www.g2.com/products/new', 'how' => 'Claim your free product profile; AI assistants heavily cite G2/Trustpilot/Capterra reviews.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'F6S / BetaList / IndieHackers', 'da' => 83, 'rel' => 'Startup Profile Link', 'url' => 'https://www.f6s.com/', 'how' => 'Create a free startup/founder profile and share your launch story with your URL.' ),
+			array( 'cat' => 'SaaS & Business Directories', 'name' => 'WordPress.org Plugins', 'da' => 95, 'rel' => 'Dofollow Author/Plugin Link', 'url' => 'https://wordpress.org/plugins/developers/add/', 'how' => 'Submit a free version of SEO Starter Divio for a massive DA 95 WordPress.org link!' ),
+			array( 'cat' => 'PDF & Media Decks', 'name' => 'SlideShare / Issuu / SpeakerDeck', 'da' => 93, 'rel' => 'Document Embed Link', 'url' => 'https://www.slideshare.net/upload', 'how' => 'Export your Black & White guide/checklist as a visual PDF deck with clickable links and upload free.' ),
+			array( 'cat' => 'PDF & Media Decks', 'name' => 'YouTube Description', 'da' => 99, 'rel' => 'Video + AI Citation', 'url' => 'https://studio.youtube.com/', 'how' => 'Record a 2-min walkthrough video and put your target URL in the top 2 lines of the description.' ),
+			array( 'cat' => 'Q&A & Communities', 'name' => 'Reddit (Relevant Subreddits)', 'da' => 97, 'rel' => 'UGC + Top AI Citations', 'url' => 'https://www.reddit.com/', 'how' => 'Give a full, genuinely helpful answer in niche threads; mention your resource naturally (never spam).' ),
+			array( 'cat' => 'Q&A & Communities', 'name' => 'Quora', 'da' => 93, 'rel' => 'Q&A + AI Citations', 'url' => 'https://www.quora.com/', 'how' => 'Answer real questions in your niche with 200+ words and link to your detailed guide as a source.' ),
+		);
+	}
+
 	public static function probe_url( string $src, string $target ): array {
-		$res = wp_remote_get( $src, array( 'timeout' => 10, 'user-agent' => 'Mozilla/5.0 (compatible; SEODivio/1.9; +' . home_url() . ')' ) );
+		$res = wp_remote_get( $src, array( 'timeout' => 10, 'user-agent' => 'Mozilla/5.0 (compatible; SEODivio/2.0; +' . home_url() . ')' ) );
 		if ( is_wp_error( $res ) ) { return array( 'code' => 0, 'found' => 0, 'rel' => 'error', 'anchor' => $res->get_error_message() ); }
 		$code = (int) wp_remote_retrieve_response_code( $res ); $body = (string) wp_remote_retrieve_body( $res );
 		$tnorm = Divio_SEO_Plugin::norm_url( $target ); $found = 0; $rtype = 'none'; $anc = '';
@@ -868,57 +1046,77 @@ class Divio_Link_Monitor {
 			}
 			update_option( 'divio_pending_referrers', $q, false );
 		}
-		$host = preg_replace( '/^www\./', '', (string) wp_parse_url( $home, PHP_URL_HOST ) );
-		if ( $host ) {
-			$rss = wp_remote_get( 'https://www.bing.com/search?format=rss&q=' . rawurlencode( "\"{$host}\" -site:{$host}" ), array( 'timeout' => 8 ) );
-			if ( ! is_wp_error( $rss ) && 200 === (int) wp_remote_retrieve_response_code( $rss ) && function_exists( 'simplexml_load_string' ) ) {
-				libxml_use_internal_errors( true ); $xml = simplexml_load_string( (string) wp_remote_retrieve_body( $rss ) ); libxml_clear_errors();
-				if ( $xml && ! empty( $xml->channel->item ) ) {
-					$cnt = 0;
-					foreach ( $xml->channel->item as $item ) {
-						if ( ++$cnt > 8 ) { break; }
-						$u = esc_url_raw( (string) $item->link ); if ( ! $u || Divio_DB::link_exists( $u ) ) { continue; }
-						$p = self::probe_url( $u, $home );
-						if ( $p['found'] && ( $id = Divio_DB::insert_link( $u, $home, self::classify_url( $u ) ) ) ) { Divio_DB::update_link_check( $id, $p['code'], 1, $p['rel'], $p['anchor'] ); ++$added; }
-					}
+		return $added;
+	}
+
+	/**
+	 * Fetches fresh live threads from open JSON APIs (Reddit, Hacker News Algolia, Dev.to) + clean Guest Post search links.
+	 */
+	public static function find_live_opportunities( string $niche, bool $force = false ): array {
+		$niche = trim( sanitize_text_field( $niche ) ) ?: Divio_Gemini::primary_niche();
+		$ck    = 'divio_opps_live_' . md5( strtolower( $niche ) );
+		if ( ! $force && is_array( $c = get_transient( $ck ) ) ) { return $c; }
+
+		$out = array( 'niche' => $niche, 'reddit' => array(), 'hn' => array(), 'devto' => array(), 'searches' => array() );
+		$sort_opts = array( 'new', 'relevance', 'comments' );
+		$sort = $sort_opts[ wp_rand( 0, 2 ) ];
+
+		$red = wp_remote_get( 'https://www.reddit.com/search.json?q=' . rawurlencode( $niche ) . '&sort=' . $sort . '&limit=12', array( 'timeout' => 7, 'user-agent' => 'WordPress/SEODivio-2.0 (+' . home_url() . ')' ) );
+		if ( ! is_wp_error( $red ) && 200 === (int) wp_remote_retrieve_response_code( $red ) ) {
+			foreach ( ( json_decode( (string) wp_remote_retrieve_body( $red ), true )['data']['children'] ?? array() ) as $ch ) {
+				$d = $ch['data'] ?? array();
+				if ( ! empty( $d['permalink'] ) ) { $out['reddit'][] = array( 'title' => (string) ( $d['title'] ?? '' ), 'sub' => 'r/' . ( $d['subreddit'] ?? '' ), 'comments' => (int) ( $d['num_comments'] ?? 0 ), 'url' => 'https://www.reddit.com' . $d['permalink'] ); }
+			}
+		}
+
+		// Hacker News Algolia API (never blocks servers, great for tech/SaaS/SEO threads).
+		$hn = wp_remote_get( 'https://hn.algolia.com/api/v1/search_by_date?query=' . rawurlencode( $niche ) . '&tags=story&hitsPerPage=8', array( 'timeout' => 6 ) );
+		if ( ! is_wp_error( $hn ) && 200 === (int) wp_remote_retrieve_response_code( $hn ) ) {
+			foreach ( ( json_decode( (string) wp_remote_retrieve_body( $hn ), true )['hits'] ?? array() ) as $h ) {
+				if ( ! empty( $h['objectID'] ) && ! empty( $h['title'] ) ) {
+					$out['hn'][] = array( 'title' => (string) $h['title'], 'comments' => (int) ( $h['num_comments'] ?? 0 ), 'url' => 'https://news.ycombinator.com/item?id=' . $h['objectID'] );
 				}
 			}
 		}
-		return $added;
-	}
-	public static function find_where_to_post( string $niche ): array {
-		$niche = trim( sanitize_text_field( $niche ) ) ?: Divio_Gemini::primary_niche(); $ck = 'divio_places_' . md5( strtolower( $niche ) );
-		if ( is_array( $c = get_transient( $ck ) ) ) { return $c; }
-		$out = array( 'niche' => $niche, 'guest_posts' => array(), 'reddit' => array(), 'tech_web20' => array() );
-		$rss = wp_remote_get( 'https://www.bing.com/search?format=rss&q=' . rawurlencode( "\"{$niche}\" (\"write for us\" OR \"guest post\" OR \"contribute\")" ), array( 'timeout' => 8 ) );
-		if ( ! is_wp_error( $rss ) && 200 === (int) wp_remote_retrieve_response_code( $rss ) && function_exists( 'simplexml_load_string' ) ) {
-			libxml_use_internal_errors( true ); $xml = simplexml_load_string( (string) wp_remote_retrieve_body( $rss ) ); libxml_clear_errors();
-			if ( $xml && ! empty( $xml->channel->item ) ) { foreach ( $xml->channel->item as $it ) { $out['guest_posts'][] = array( 'title' => (string) $it->title, 'url' => esc_url_raw( (string) $it->link ) ); if ( count( $out['guest_posts'] ) >= 10 ) { break; } } }
-		}
-		$red = wp_remote_get( 'https://www.reddit.com/search.json?q=' . rawurlencode( $niche ) . '&sort=new&limit=10', array( 'timeout' => 8, 'user-agent' => 'WordPress/SEODivio-1.9 (+' . home_url() . ')' ) );
-		if ( ! is_wp_error( $red ) && 200 === (int) wp_remote_retrieve_response_code( $red ) ) {
-			foreach ( ( json_decode( (string) wp_remote_retrieve_body( $red ), true )['data']['children'] ?? array() ) as $ch ) {
-				$d = $ch['data'] ?? array(); if ( ! empty( $d['permalink'] ) ) { $out['reddit'][] = array( 'title' => (string) ( $d['title'] ?? '' ), 'sub' => 'r/' . ( $d['subreddit'] ?? '' ), 'url' => 'https://www.reddit.com' . $d['permalink'] ); }
+
+		$tag = preg_replace( '/[^a-z0-9]/', '', strtolower( explode( ' ', $niche )[0] ?? 'seo' ) );
+		$dev = wp_remote_get( 'https://dev.to/api/articles?per_page=6&tag=' . rawurlencode( $tag ?: 'seo' ), array( 'timeout' => 6 ) );
+		if ( ! is_wp_error( $dev ) && 200 === (int) wp_remote_retrieve_response_code( $dev ) ) {
+			foreach ( ( json_decode( (string) wp_remote_retrieve_body( $dev ), true ) ?: array() ) as $a ) {
+				if ( ! empty( $a['url'] ) ) { $out['devto'][] = array( 'title' => (string) ( $a['title'] ?? '' ), 'url' => esc_url_raw( $a['url'] ) ); }
 			}
 		}
-		$out['tech_web20'][] = array( 'platform' => 'Medium (Web 2.0)', 'url' => 'https://medium.com/new-story', 'title' => 'Publish original article' );
-		$out['tech_web20'][] = array( 'platform' => 'Substack (Web 2.0)', 'url' => 'https://substack.com/', 'title' => 'Publish newsletter / post' );
-		$out['tech_web20'][] = array( 'platform' => 'Paragraph.com (Web 3.0)', 'url' => 'https://paragraph.com/', 'title' => 'Publish Web 3.0 article' );
-		$out['tech_web20'][] = array( 'platform' => 'Dev.to / Hashnode', 'url' => 'https://dev.to/', 'title' => 'Publish tech / SaaS guide' );
-		set_transient( $ck, $out, 30 * MINUTE_IN_SECONDS ); return $out;
+
+		$out['searches'] = array(
+			'Individual Niche Blogs Accepting Guest Posts' => 'https://www.google.com/search?q=' . rawurlencode( "\"{$niche}\" (\"write for us\" OR \"submit a guest post\") -inurl:list -\"best guest post sites\" -\"100\"" ),
+			'Resource Pages ("useful links" in your niche)' => 'https://www.google.com/search?q=' . rawurlencode( "\"{$niche}\" (\"useful resources\" OR \"helpful links\" OR \"recommended tools\") -youtube" ),
+			'Niche Forums & Communities' => 'https://www.google.com/search?q=' . rawurlencode( "\"{$niche}\" (inurl:forum OR inurl:community OR site:quora.com)" ),
+		);
+
+		set_transient( $ck, $out, 15 * MINUTE_IN_SECONDS );
+		return $out;
 	}
 }
 
 class Divio_Cron {
 	public static function init() {
 		add_action( 'divio_daily_link_check', function () { Divio_Link_Monitor::auto_discover(); Divio_Link_Monitor::check_batch( 15 ); } );
-		add_action( 'divio_weekly_spam_audit', function () { Divio_Auditors::run_batch( 0, 20 ); Divio_AI_Questions::auto_find_all( '', true ); } );
+		add_action( 'divio_weekly_spam_audit', array( __CLASS__, 'weekly' ) );
+		add_action( 'divio_continue_audit', array( __CLASS__, 'weekly' ), 10, 2 );
+		add_action( 'divio_expire_work', array( 'Divio_Auditors', 'cleanup' ) );
+	}
+	public static function weekly( string $token = '', int $offset = 0 ) {
+		Divio_DB::maybe_upgrade(); $result = Divio_Auditors::run_batch( $offset, 10, $token );
+		if ( ! empty( $result['error'] ) ) { set_transient( 'divio_notice', array( 'warning', $result['error'] ), DAY_IN_SECONDS ); return; }
+		if ( ! $result['finished'] ) { wp_schedule_single_event( time() + 15, 'divio_continue_audit', array( $result['token'], $result['next_offset'] ) ); return; }
+		Divio_AI_Questions::auto_find_all( '', true );
 	}
 	public static function schedule() {
+		if ( ! wp_next_scheduled( 'divio_expire_work' ) ) { wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', 'divio_expire_work' ); }
 		if ( ! wp_next_scheduled( 'divio_daily_link_check' ) ) { wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', 'divio_daily_link_check' ); }
 		if ( ! wp_next_scheduled( 'divio_weekly_spam_audit' ) ) { wp_schedule_event( time() + DAY_IN_SECONDS, 'weekly', 'divio_weekly_spam_audit' ); }
 	}
-	public static function unschedule() { wp_clear_scheduled_hook( 'divio_daily_link_check' ); wp_clear_scheduled_hook( 'divio_weekly_spam_audit' ); }
+	public static function unschedule() { wp_clear_scheduled_hook( 'divio_expire_work' ); wp_unschedule_hook( 'divio_continue_audit' ); wp_clear_scheduled_hook( 'divio_daily_link_check' ); wp_clear_scheduled_hook( 'divio_weekly_spam_audit' ); }
 }
 
 class Divio_Updater {
@@ -957,37 +1155,30 @@ class Divio_Admin {
 
 	public static function build_page_steps( object $row, array $arch, array $decay_map ): array {
 		$steps = array(); $pid = (int) $row->post_id; $url = Divio_SEO_Plugin::norm_url( (string) get_permalink( $pid ) );
-		if ( ! empty( $decay_map[ $url ] ) ) {
-			$dc = $decay_map[ $url ];
-			$steps[] = "URGENT TRAFFIC DECAY: Clicks dropped {$dc['prev_clicks']} -> {$dc['cur_clicks']} (Pos +{$dc['pos_shift']}). Refresh data, add Query Fan-Out sub-sections, and re-publish.";
-		}
-		foreach ( ( $arch['cannibalization'] ?? array() ) as $sig => $ids ) {
-			if ( in_array( $pid, $ids, true ) ) { $steps[] = 'CANNIBALIZATION FIX: Competes on "' . $sig . '" with Post IDs ' . implode( ', ', array_diff( $ids, array( $pid ) ) ) . '. Merge into strongest page (301 redirect) or differentiate intent.'; }
-		}
-		foreach ( ( $arch['dup_titles'] ?? array() ) as $ids ) { if ( in_array( $pid, $ids, true ) ) { $steps[] = 'DUPLICATE TITLE FIX: Shares SEO title with Post IDs ' . implode( ', ', array_diff( $ids, array( $pid ) ) ) . '. Write a unique 35-60 char title.'; break; } }
-		foreach ( ( $arch['dup_metas'] ?? array() ) as $ids ) { if ( in_array( $pid, $ids, true ) ) { $steps[] = 'DUPLICATE META FIX: Shares meta description with another URL. Write a unique 125-155 char summary.'; break; } }
-		if ( in_array( $pid, $arch['dead_pages'] ?? array(), true ) ) { $steps[] = '0-IMPRESSION PAGE (Search Console): Getting 0 impressions. Improve title/depth, add internal links below, or merge/noindex.'; }
+		if ( ! empty( $decay_map[ $url ] ) ) { $dc = $decay_map[ $url ]; $steps[] = "URGENT TRAFFIC DECAY: Clicks dropped {$dc['prev_clicks']} -> {$dc['cur_clicks']} (Pos +{$dc['pos_shift']}). Refresh stats & Query Fan-Out sections."; }
+		foreach ( ( $arch['cannibalization'] ?? array() ) as $sig => $ids ) { if ( in_array( $pid, $ids, true ) ) { $steps[] = 'CANNIBALIZATION FIX: Competes on "' . $sig . '" with IDs ' . implode( ', ', array_diff( $ids, array( $pid ) ) ) . '. Merge (301) or differentiate intent.'; } }
+		foreach ( ( $arch['dup_titles'] ?? array() ) as $ids ) { if ( in_array( $pid, $ids, true ) ) { $steps[] = 'DUPLICATE TITLE FIX: Write a unique 35-60 char title.'; break; } }
+		foreach ( ( $arch['dup_metas'] ?? array() ) as $ids ) { if ( in_array( $pid, $ids, true ) ) { $steps[] = 'DUPLICATE META FIX: Write a unique 125-155 char summary.'; break; } }
+		if ( in_array( $pid, $arch['dead_pages'] ?? array(), true ) ) { $steps[] = '0-IMPRESSION PAGE (Search Console): Improve title/depth, add internal links, or merge/noindex.'; }
 		foreach ( ( $arch['link_opps'] ?? array() ) as $lo ) {
-			if ( (int) $lo['target_id'] === $pid ) { $steps[] = 'ADD INCOMING LINK: Open "' . get_the_title( $lo['source_id'] ) . '" -> highlight "' . $lo['phrase'] . '" -> link to ' . $lo['target_url'] . '.'; }
-			if ( (int) $lo['source_id'] === $pid ) { $steps[] = 'ADD OUTGOING LINK: Inside this page, link "' . $lo['phrase'] . '" to orphan page ' . $lo['target_url'] . '.'; }
+			if ( (int) $lo['target_id'] === $pid ) { $steps[] = 'ADD INCOMING LINK: Open "' . get_the_title( $lo['source_id'] ) . '" -> link "' . $lo['phrase'] . '" to ' . $lo['target_url']; }
+			if ( (int) $lo['source_id'] === $pid ) { $steps[] = 'ADD OUTGOING LINK: Link "' . $lo['phrase'] . '" to orphan ' . $lo['target_url']; }
 		}
-		if ( 0 === (int) $row->incoming_links ) { $steps[] = 'ORPHAN PAGE FIX: 0 incoming links. Add contextual links pointing here from 2+ related posts or your category hub.'; }
+		if ( 0 === (int) $row->incoming_links ) { $steps[] = 'ORPHAN PAGE FIX: 0 incoming links. Link here from 2+ related posts or category hub.'; }
 		foreach ( ( json_decode( (string) $row->recommendations, true ) ?: array() ) as $r ) { $steps[] = $r; }
 		foreach ( ( json_decode( (string) $row->paragraph_edits, true ) ?: array() ) as $e ) { $steps[] = $e; }
-		if ( ! empty( $steps ) ) { $steps[] = 'FINAL PUBLISH & RE-INDEX: Click Update in WordPress (IndexNow pings Bing/ChatGPT automatically) -> Request Indexing in Google Search Console if major edits were made.'; }
+		if ( $steps ) { $steps[] = 'FINAL PUBLISH: Click Update in WordPress (IndexNow pings Bing/ChatGPT) -> Request Indexing in GSC if major edits were made.'; }
 		return array_values( array_unique( $steps ) );
 	}
 
 	public static function render_bw_pdf() {
 		if ( ! current_user_can( 'manage_options' ) ) { wp_die( 'Unauthorized' ); } check_admin_referer( 'divio_bw_pdf' );
 		$pid = absint( $_GET['pid'] ?? 0 ); $audits = Divio_DB::get_audits( 1000, $pid );
-		if ( empty( $audits ) ) { Divio_Auditors::run_batch( 0, 10 ); $audits = Divio_DB::get_audits( 1000, $pid ); }
-		$sum = Divio_DB::get_summary(); $tech = Divio_Technical_SEO::run(); $arch = get_option( 'divio_site_architecture', array() );
-		if ( ! is_array( $arch ) ) { $arch = array(); }
+		if ( empty( $audits ) ) { wp_die( 'No completed audit is available yet. Run Crawl All Sitemap Pages first.' ); }
+		$sum = Divio_DB::get_summary(); $tech = Divio_Technical_SEO::run(); $arch = get_option( 'divio_site_architecture', array() ); if ( ! is_array( $arch ) ) { $arch = array(); }
 		$psi = get_transient( 'divio_psi_mobile' ); $ailog = get_option( 'divio_ai_log', array() );
-		$decay = Divio_Site_Kit::content_decay(); $decay_map = array();
-		foreach ( $decay as $d ) { $decay_map[ Divio_SEO_Plugin::norm_url( (string) $d['url'] ) ] = $d; }
-		$auto_q = Divio_AI_Questions::auto_find_all(); $places = Divio_Link_Monitor::find_where_to_post( '' );
+		$decay = Divio_Site_Kit::content_decay(); $decay_map = array(); foreach ( $decay as $d ) { $decay_map[ Divio_SEO_Plugin::norm_url( (string) $d['url'] ) ] = $d; }
+		$auto_q = Divio_AI_Questions::auto_find_all();
 		?><!doctype html><html><head><meta charset="utf-8"><title>SEO Starter Divio — Step-by-Step Sitemap Report</title>
 		<style>@page{size:A4;margin:12mm}*{color:#000!important;background:#fff!important;box-sizing:border-box}body{font-family:Arial,sans-serif;font-size:11px;line-height:1.42;margin:0;padding:14px}h1{font-size:18px;border-bottom:2px solid #000;padding-bottom:5px;margin:0 0 8px}h2{font-size:13.5px;border-bottom:1.5px solid #000;padding-bottom:3px;margin:14px 0 7px}.no-print{margin-bottom:12px;padding:10px;border:1px solid #000}.btn{padding:6px 12px;border:1px solid #000;font-weight:bold;cursor:pointer}table{width:100%;border-collapse:collapse;margin-bottom:10px}th,td{border:1px solid #000;padding:4px 6px;text-align:left;vertical-align:top}.page-card{border:1.5px solid #000;padding:9px 11px;margin-bottom:12px;page-break-inside:avoid}.page-head{font-weight:bold;font-size:12.5px;border-bottom:1px solid #000;padding-bottom:4px;margin-bottom:5px}.snap{border:1px solid #000;padding:5px 7px;margin:5px 0 7px;font-size:10.5px}ul{margin:4px 0 6px;padding-left:16px}li{margin-bottom:3px}@media print{.no-print{display:none}body{padding:0}}</style>
 		</head><body><div class="no-print"><button class="btn" onclick="window.print()">Print / Save as Black &amp; White PDF</button></div>
@@ -995,35 +1186,79 @@ class Divio_Admin {
 		<p><strong>Site:</strong> <?php echo esc_html( home_url() ); ?> | <strong>Health:</strong> <?php echo esc_html( $sum['health'] ); ?>/100 | <strong>Sitemap Pages:</strong> <?php echo esc_html( $sum['audited'] ); ?> | <strong>Orphans:</strong> <?php echo esc_html( $sum['orphans'] ); ?> | <strong>High Spam:</strong> <?php echo esc_html( $sum['high_spam'] ); ?> | <strong>Date:</strong> <?php echo esc_html( current_time( 'Y-m-d H:i' ) ); ?></p>
 		<?php if ( ! $pid ) : ?>
 			<?php if ( is_array( $psi ) && empty( $psi['error'] ) ) : ?><p><strong>Mobile PageSpeed Lab:</strong> <?php echo esc_html( $psi['score'] ); ?>/100 | LCP: <?php echo esc_html( $psi['lcp'] ); ?> | TBT: <?php echo esc_html( $psi['tbt'] ); ?> | CLS: <?php echo esc_html( $psi['cls'] ); ?></p><?php endif; ?>
-			<h2>1. Site-Wide Technical SEO &amp; Server Steps (21 Checks)</h2><table><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>Step-by-Step How to Fix</th></tr></thead><tbody>
+			<h2>1. Site-Wide Technical SEO Steps</h2><table><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>Step-by-Step How to Fix</th></tr></thead><tbody>
 			<?php foreach ( $tech as $c ) : ?><tr><td><?php echo esc_html( $c['label'] ); ?></td><td><strong>[<?php echo esc_html( $c['sev'] ); ?>]</strong></td><td><?php echo esc_html( $c['detail'] ); ?></td><td><?php echo esc_html( $c['how'] ); ?></td></tr><?php endforeach; ?></tbody></table>
-			<h2>2. Site-Wide AI Signals, Auto-Questions &amp; Where to Post</h2><ul>
-			<li><strong>AI Bot Visits:</strong> <?php echo esc_html( wp_json_encode( $ailog['bots'] ?? array() ) ); ?> | <strong>AI Referrals:</strong> <?php echo esc_html( wp_json_encode( $ailog['refs'] ?? array() ) ); ?></li>
-			<?php foreach ( array_slice( array_merge( array_column( $auto_q['sc'], 'key' ), $auto_q['suggest'], array_column( $auto_q['reddit'], 'q' ) ), 0, 10 ) as $aq ) { echo '<li>[New Question to Answer] ' . esc_html( $aq ) . '</li>'; }
-			foreach ( array_slice( $places['guest_posts'], 0, 4 ) as $gp ) { echo '<li>[Where to Post] ' . esc_html( $gp['title'] . ' — ' . $gp['url'] ) . '</li>'; } ?></ul>
+			<h2>2. AI Signals &amp; Auto-Discovered Questions</h2><ul>
+			<li><strong>AI Bots:</strong> <?php echo esc_html( wp_json_encode( $ailog['bots'] ?? array() ) ); ?> | <strong>AI Referrals:</strong> <?php echo esc_html( wp_json_encode( $ailog['refs'] ?? array() ) ); ?></li>
+			<?php foreach ( array_slice( array_merge( array_column( $auto_q['sc'], 'key' ), $auto_q['suggest'], array_column( $auto_q['reddit'], 'q' ) ), 0, 10 ) as $aq ) { echo '<li>[Question] ' . esc_html( $aq ) . '</li>'; } ?></ul>
 		<?php endif; ?>
-		<h2><?php echo $pid ? 'Step-by-Step Page Fix Checklist' : '3. Every Sitemap Page — Step-by-Step Fix &amp; Paragraph Checklists'; ?></h2>
+		<h2><?php echo $pid ? 'Step-by-Step Page Fix Checklist' : '3. Every Sitemap Page — Step-by-Step Checklists'; ?></h2>
 		<?php foreach ( $audits as $row ) :
-			$p = get_post( $row->post_id ); $wc = $p ? str_word_count( wp_strip_all_tags( Divio_Auditors::get_real_html( $p ) ) ) : 0;
+			$p = get_post( $row->post_id ); $wc = $p ? str_word_count( wp_strip_all_tags( Divio_Auditors::get_real_html( $p, $null_s, false ) ) ) : 0;
 			$days = $p ? (int) floor( ( time() - strtotime( $p->post_modified_gmt ) ) / DAY_IN_SECONDS ) : 0;
 			$au = $p ? get_userdata( (int) $p->post_author ) : null;
 			$steps = self::build_page_steps( $row, $arch, $decay_map );
 			?>
-		<div class="page-card"><div class="page-head"><?php echo esc_html( get_the_title( $row->post_id ) ?: '(No title)' ); ?> (ID #<?php echo esc_html( $row->post_id ); ?>) — Content: <?php echo esc_html( $row->content_score ); ?>/100 | Spam Risk: <?php echo esc_html( $row->spam_risk_score ); ?>/100 | AI Citation: <?php echo esc_html( $row->ai_citation_score ); ?>/100</div>
-		<div class="snap">
-			<strong>URL:</strong> <?php echo esc_html( get_permalink( $row->post_id ) ); ?> | <strong>Words:</strong> <?php echo esc_html( $wc ); ?> | <strong>Updated:</strong> <?php echo esc_html( $days ); ?>d ago | <strong>Author:</strong> <?php echo esc_html( $au ? $au->user_login : '-' ); ?> | <strong>Links (In/Out):</strong> <?php echo esc_html( $row->incoming_links . '/' . $row->outgoing_internal ); ?><br>
-			<strong>Current Title (<?php echo esc_html( Divio_SEO_Plugin::slen( $row->seo_title ) ); ?>c):</strong> <?php echo esc_html( $row->seo_title ); ?><br>
-			<strong>Current Meta (<?php echo esc_html( Divio_SEO_Plugin::slen( $row->meta_desc ) ); ?>c):</strong> <?php echo esc_html( $row->meta_desc ?: '(EMPTY)' ); ?>
-		</div>
-		<strong>Exact Steps &amp; All Paragraphs Audited:</strong>
-		<?php if ( empty( $steps ) ) : ?><p><strong>[PASS]</strong> Nothing urgent to change on this page.</p><?php else : ?>
+		<div class="page-card"><div class="page-head"><?php echo esc_html( get_the_title( $row->post_id ) ?: '(No title)' ); ?> (#<?php echo esc_html( $row->post_id ); ?>) — Content: <?php echo esc_html( $row->content_score ); ?>/100 | Spam: <?php echo esc_html( $row->spam_risk_score ); ?>/100 | AI: <?php echo esc_html( $row->ai_citation_score ); ?>/100</div>
+		<div class="snap"><strong>URL:</strong> <?php echo esc_html( get_permalink( $row->post_id ) ); ?> | <strong>Words:</strong> <?php echo esc_html( $wc ); ?> | <strong>Updated:</strong> <?php echo esc_html( $days ); ?>d ago | <strong>Author:</strong> <?php echo esc_html( $au ? $au->user_login : '-' ); ?> | <strong>Links:</strong> <?php echo esc_html( $row->incoming_links . '/' . $row->outgoing_internal ); ?><br>
+		<strong>Title (<?php echo esc_html( Divio_SEO_Plugin::slen( $row->seo_title ) ); ?>c):</strong> <?php echo esc_html( $row->seo_title ); ?><br>
+		<strong>Meta (<?php echo esc_html( Divio_SEO_Plugin::slen( $row->meta_desc ) ); ?>c):</strong> <?php echo esc_html( $row->meta_desc ?: '(EMPTY)' ); ?></div>
+		<?php if ( empty( $steps ) ) : ?><p><strong>[PASS]</strong> Clean.</p><?php else : ?>
 		<ul><?php $n = 1; foreach ( $steps as $st ) { echo '<li>[ ] <strong>Step ' . esc_html( $n++ ) . ':</strong> ' . esc_html( $st ) . '</li>'; } ?></ul>
 		<?php endif; ?></div><?php endforeach; ?><script>window.onload=function(){setTimeout(function(){window.print();},250);};</script></body></html><?php exit;
 	}
 
+	private static function cleanup_panel() {
+		global $wpdb; $job = get_option( Divio_Auditors::JOB, array() ); $log = get_option( 'divio_ai_log', array() ); $when = get_option( 'divio_last_audit_time', '' );
+		$rows = (int) $wpdb->get_var( 'SELECT COUNT(*) FROM ' . Divio_DB::table_audits() ); $staged = (int) $wpdb->get_var( 'SELECT COUNT(*) FROM ' . Divio_DB::stage() );
+		echo '<div class="divio-box"><h2>Audit Storage</h2><p>Latest report: ' . esc_html( $when ?: 'None yet' ) . ' · ' . esc_html( $rows ) . ' pages · Temporary rows: ' . esc_html( $staged ) . '</p>';
+		if ( ! empty( $job['token'] ) ) {
+			echo '<p>In progress: ' . esc_html( $job['offset'] . ' / ' . count( $job['ids'] ) ) . ' <a class="button button-primary" href="' . esc_url( self::crawl_link( $job['offset'], $job['token'] ) ) . '">Resume</a></p>';
+			self::cleanup_form( 'discard', 'Discard unfinished audit', 'Delete temporary rows only.', $job['token'] );
+		}
+		echo '</div><div class="divio-box"><h2>AI Traffic Log</h2><p>Bots: ' . esc_html( array_sum( (array) ( $log['bots'] ?? array() ) ) ) . ' | Referrals: ' . esc_html( array_sum( (array) ( $log['refs'] ?? array() ) ) ) . '</p>';
+		echo '<form method="post" style="margin:10px 0">'; wp_nonce_field( 'divio_retention' );
+		echo '<label><input type="checkbox" name="reset_ai" value="1" ' . checked( (bool) get_option( 'divio_reset_ai_after_audit', false ), true, false ) . '> Reset AI traffic log after each audit</label> <button class="button" name="divio_retention" value="1">Save</button></form>';
+		self::cleanup_form( 'traffic', 'Clear AI traffic log', 'Reset AI bot & referral counters.' );
+		echo '</div>';
+	}
+
+	private static function cleanup_form( string $action, string $label, string $warning, string $token = '' ) {
+		echo '<form method="post">'; wp_nonce_field( 'divio_cleanup_' . $action . $token );
+		echo '<input type="hidden" name="divio_token" value="' . esc_attr( $token ) . '"><label><input type="checkbox" required name="divio_confirm" value="1"> ' . esc_html( $warning ) . '</label> <button class="button" name="divio_cleanup" value="' . esc_attr( $action ) . '">' . esc_html( $label ) . '</button></form>';
+	}
+
+	private static function crawl_link( int $offset, string $token ): string {
+		return add_query_arg( array( 'page' => 'seo-starter-divio', 'tab' => 'reports', 'crawl_offset' => $offset, 'divio_run' => $token, '_wpnonce' => wp_create_nonce( 'divio_crawl_' . $token . '_' . $offset ) ), admin_url( 'admin.php' ) );
+	}
+
 	public static function actions() {
 		if ( ! current_user_can( 'manage_options' ) ) { return; }
-		if ( isset( $_POST['divio_run_audit'] ) ) { check_admin_referer( 'divio_audit' ); self::go( 'reports', array( 'crawl_offset' => 0, '_wpnonce' => wp_create_nonce( 'divio_crawl' ) ) ); }
+		if ( isset( $_POST['divio_retention'] ) ) { check_admin_referer( 'divio_retention' ); update_option( 'divio_reset_ai_after_audit', '1' === ( $_POST['reset_ai'] ?? '' ) ? 1 : 0, false ); set_transient( 'divio_notice', array( 'success', 'Preference saved.' ), 60 ); self::go( 'cleanup' ); }
+		if ( isset( $_POST['divio_cleanup'] ) ) {
+			$action = sanitize_key( wp_unslash( $_POST['divio_cleanup'] ) ); $token = sanitize_key( wp_unslash( $_POST['divio_token'] ?? '' ) ); check_admin_referer( 'divio_cleanup_' . $action . $token );
+			if ( 'traffic' === $action ) { Divio_Auditors::reset_traffic(); set_transient( 'divio_notice', array( 'success', 'Traffic log cleared.' ), 60 ); }
+			elseif ( 'discard' === $action ) { Divio_Auditors::cleanup( $token, false ); set_transient( 'divio_notice', array( 'success', 'Temporary audit discarded.' ), 60 ); }
+			self::go( 'cleanup' );
+		}
+		if ( isset( $_POST['divio_mark_posted'] ) ) {
+			check_admin_referer( 'divio_posted' );
+			$pname = sanitize_text_field( wp_unslash( $_POST['plat_name'] ?? '' ) );
+			$purl  = esc_url_raw( wp_unslash( $_POST['posted_url'] ?? '' ) );
+			$done  = get_option( 'divio_posted_platforms', array() ); if ( ! is_array( $done ) ) { $done = array(); }
+			if ( $pname ) { $done[ $pname ] = current_time( 'Y-m-d' ); update_option( 'divio_posted_platforms', $done, false ); }
+			if ( $purl ) { Divio_DB::insert_link( $purl, home_url(), Divio_Link_Monitor::classify_url( $purl ) ); }
+			set_transient( 'divio_notice', array( 'success', "Marked '{$pname}' as posted" . ( $purl ? ' & added live URL to Backlinks!' : '!' ) ), 40 );
+			self::go( 'where-to-post' );
+		}
+		if ( isset( $_POST['divio_refresh_opps'] ) ) {
+			check_admin_referer( 'divio_ro' );
+			$niche = sanitize_text_field( wp_unslash( $_POST['niche'] ?? '' ) );
+			Divio_Link_Monitor::find_live_opportunities( $niche, true );
+			set_transient( 'divio_notice', array( 'success', 'Fetched fresh live opportunities!' ), 30 );
+			self::go( 'where-to-post', $niche ? array( 'niche' => $niche ) : array() );
+		}
+		if ( isset( $_POST['divio_run_audit'] ) ) { check_admin_referer( 'divio_audit' ); wp_safe_redirect( self::crawl_link( 0, '' ) ); exit; }
 		if ( isset( $_POST['divio_run_psi'] ) ) { check_admin_referer( 'divio_psi' ); $r = Divio_Technical_SEO::run_psi_mobile(); set_transient( 'divio_notice', array( empty( $r['error'] ) ? 'success' : 'error', empty( $r['error'] ) ? "Mobile PageSpeed: {$r['score']}/100 (LCP {$r['lcp']}, CLS {$r['cls']})" : $r['error'] ), 60 ); self::go( 'technical-seo' ); }
 		if ( isset( $_POST['divio_export_zip'] ) ) {
 			check_admin_referer( 'divio_export_zip_action' );
@@ -1035,10 +1270,11 @@ class Divio_Admin {
 					header( 'Content-Length: ' . filesize( $tmp ) ); readfile( $tmp ); @unlink( $tmp ); exit;
 				}
 			}
-			set_transient( 'divio_notice', array( 'error', 'ZipArchive not enabled on host.' ), 30 ); self::go( 'settings' );
+			set_transient( 'divio_notice', array( 'error', 'ZipArchive not enabled.' ), 30 ); self::go( 'settings' );
 		}
 		if ( isset( $_POST['divio_auto_brand'] ) ) { check_admin_referer( 'divio_auto_brand_action' ); $s = get_option( 'divio_seo_settings', array() ); $s['brand_voice'] = Divio_Gemini::auto_brand_prompt(); update_option( 'divio_seo_settings', $s ); set_transient( 'divio_notice', array( 'success', 'Brand Prompt built!' ), 30 ); self::go( 'settings' ); }
-		if ( isset( $_POST['divio_discover_links'] ) ) { check_admin_referer( 'divio_disc' ); $c = Divio_Link_Monitor::auto_discover(); set_transient( 'divio_notice', array( 'success', "Discovered {$c} backlink(s)." ), 40 ); self::go( 'where-to-post' ); }
+		if ( isset( $_POST['divio_discover_links'] ) ) { check_admin_referer( 'divio_disc' ); $c = Divio_Link_Monitor::auto_discover(); set_transient( 'divio_notice', array( 'success', "Discovered {$c} referrer backlink(s)." ), 40 ); self::go( 'where-to-post' ); }
+		if ( isset( $_POST['divio_check_batch'] ) ) { check_admin_referer( 'divio_cb' ); Divio_Link_Monitor::check_batch( 10 ); set_transient( 'divio_notice', array( 'success', 'Checked next 10 backlinks.' ), 30 ); self::go( 'where-to-post' ); }
 		if ( isset( $_POST['divio_refresh_questions'] ) ) { check_admin_referer( 'divio_rq' ); Divio_AI_Questions::auto_find_all( '', true ); set_transient( 'divio_notice', array( 'success', 'Auto-Questions refreshed!' ), 30 ); self::go( 'ai-citations' ); }
 		if ( isset( $_POST['divio_refresh_sk'] ) ) { check_admin_referer( 'divio_sk' ); Divio_Site_Kit::clear_cache(); self::go( 'site-kit' ); }
 		if ( isset( $_GET['divio_noindex'], $_GET['pid'] ) ) { $pid = absint( $_GET['pid'] ); check_admin_referer( 'divio_ni_' . $pid ); update_post_meta( $pid, '_divio_noindex', '1' === get_post_meta( $pid, '_divio_noindex', true ) ? '0' : '1' ); self::go( 'spam-audit' ); }
@@ -1046,7 +1282,7 @@ class Divio_Admin {
 			check_admin_referer( 'divio_set' ); $bv = sanitize_textarea_field( wp_unslash( $_POST['brand_voice'] ?? '' ) );
 			update_option( 'divio_seo_settings', array(
 				'auto_sponsored' => isset( $_POST['auto_sponsored'] ) ? 1 : 0, 'auto_noindex_thin' => isset( $_POST['auto_noindex_thin'] ) ? 1 : 0,
-				'auto_schema' => isset( $_POST['auto_schema'] ) ? 1 : 0, 'auto_backlink_catch' => isset( $_POST['auto_backlink_catch'] ) ? 1 : 0,
+				'auto_schema' => isset( $_POST['auto_schema'] ) ? 1 : 0, 'auto_faq' => isset( $_POST['auto_faq'] ) ? 1 : 0, 'auto_backlink_catch' => isset( $_POST['auto_backlink_catch'] ) ? 1 : 0,
 				'auto_llms_txt' => isset( $_POST['auto_llms_txt'] ) ? 1 : 0, 'auto_indexnow' => isset( $_POST['auto_indexnow'] ) ? 1 : 0,
 				'thin_word_limit' => max( 50, absint( $_POST['thin_word_limit'] ?? 250 ) ), 'affiliate_patterns' => sanitize_text_field( wp_unslash( $_POST['affiliate_patterns'] ?? '' ) ),
 				'psi_api_key' => sanitize_text_field( wp_unslash( $_POST['psi_api_key'] ?? '' ) ), 'brand_voice' => $bv ?: Divio_Gemini::auto_brand_prompt(),
@@ -1059,17 +1295,20 @@ class Divio_Admin {
 	private static function pill( string $txt, string $cls ): string { return '<span class="divio-pill ' . esc_attr( $cls ) . '">' . esc_html( $txt ) . '</span>'; }
 
 	public static function render() {
-		if ( isset( $_GET['crawl_offset'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ?? '' ) ), 'divio_crawl' ) ) {
-			$res = Divio_Auditors::run_batch( absint( $_GET['crawl_offset'] ), 10 );
+		if ( ! current_user_can( 'manage_options' ) ) { return; }
+		$offset = absint( $_GET['crawl_offset'] ?? 0 ); $token = sanitize_key( wp_unslash( $_GET['divio_run'] ?? '' ) );
+		if ( isset( $_GET['crawl_offset'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ?? '' ) ), 'divio_crawl_' . $token . '_' . $offset ) ) {
+			$res = Divio_Auditors::run_batch( $offset, 10, $token );
 			if ( empty( $res['finished'] ) ) {
-				$next = wp_nonce_url( admin_url( 'admin.php?page=seo-starter-divio&tab=reports&crawl_offset=' . $res['next_offset'] ), 'divio_crawl' );
+				$next = self::crawl_link( $res['next_offset'], $res['token'] );
 				echo '<div class="wrap"><div class="notice notice-info"><p><strong>Crawling Sitemap Pages &amp; Reading All Paragraphs...</strong> Checked <strong>' . esc_html( $res['done'] ) . ' / ' . esc_html( $res['total'] ) . '</strong> items...</p></div></div><meta http-equiv="refresh" content="0;url=' . esc_url( $next ) . '">';
 				return;
 			}
-			set_transient( 'divio_notice', array( 'success', 'Sitemap Crawl Complete! All pages & paragraphs audited (Elementor templates excluded).' ), 60 );
+			$msg = ! empty( $res['error'] ) ? array( 'error', $res['error'] ) : array( 'success', 'Crawl complete! Audited ' . ( $res['audited'] ?? 0 ) . ' sitemap pages.' );
+			set_transient( 'divio_notice', $msg, 60 );
 		}
 		$tab  = sanitize_key( $_GET['tab'] ?? 'dashboard' );
-		$tabs = array( 'dashboard' => 'Dashboard', 'reports' => 'Step-by-Step Reports & PDF', 'technical-seo' => 'Technical SEO & PSI', 'architecture' => 'Orphans, Decay & Links', 'ai-citations' => 'Auto-Questions & AI Log', 'where-to-post' => 'Where to Post & Backlinks', 'site-kit' => 'Site Kit', 'spam-audit' => 'Spam & AI-Slop', 'settings' => 'Settings & Export' );
+		$tabs = array( 'dashboard' => 'Dashboard', 'reports' => 'Step-by-Step Reports & PDF', 'where-to-post' => 'Free High-DA Backlinks', 'technical-seo' => 'Technical SEO & PSI', 'architecture' => 'Orphans, Decay & Links', 'ai-citations' => 'Auto-Questions & AI Log', 'site-kit' => 'Site Kit', 'spam-audit' => 'Spam & AI-Slop', 'cleanup' => 'Logs & Cleanup', 'settings' => 'Settings & Export' );
 		$not  = get_transient( 'divio_notice' ); if ( $not ) { delete_transient( 'divio_notice' ); }
 		$pdf_all = wp_nonce_url( admin_url( 'admin-post.php?action=divio_bw_pdf' ), 'divio_bw_pdf' );
 		?>
@@ -1085,7 +1324,7 @@ class Divio_Admin {
 					$decay_map = array(); foreach ( Divio_Site_Kit::content_decay() as $d ) { $decay_map[ Divio_SEO_Plugin::norm_url( (string) $d['url'] ) ] = $d; }
 					echo '<div class="divio-box" style="display:flex;gap:10px;flex-wrap:wrap"><form method="post">'; wp_nonce_field( 'divio_audit' );
 					echo '<button name="divio_run_audit" class="button button-primary">Crawl All Sitemap Pages</button></form><a href="' . esc_url( $pdf_all ) . '" target="_blank" class="button button-secondary">Save Full Step-by-Step Black &amp; White PDF</a></div>';
-					echo '<table class="widefat striped"><thead><tr><th>Page</th><th>Scores</th><th>Step-by-Step Fix Checklist (All Paragraphs Included)</th><th>PDF</th></tr></thead><tbody>';
+					echo '<table class="widefat striped"><thead><tr><th>Page</th><th>Scores</th><th>Step-by-Step Fix Checklist</th><th>PDF</th></tr></thead><tbody>';
 					foreach ( Divio_DB::get_audits( 1000 ) as $r ) {
 						$steps = self::build_page_steps( $r, $arch, $decay_map );
 						$pdf_one = wp_nonce_url( admin_url( 'admin-post.php?action=divio_bw_pdf&pid=' . $r->post_id ), 'divio_bw_pdf' );
@@ -1095,11 +1334,57 @@ class Divio_Admin {
 						echo '</td><td><a href="' . esc_url( $pdf_one ) . '" target="_blank" class="button button-small">B&amp;W PDF</a></td></tr>';
 					}
 					echo '</tbody></table>';
+				} elseif ( 'where-to-post' === $tab ) {
+					$niche  = sanitize_text_field( wp_unslash( $_GET['niche'] ?? '' ) );
+					$cat_f  = sanitize_text_field( wp_unslash( $_GET['cat'] ?? 'all' ) );
+					$opps   = Divio_Link_Monitor::find_live_opportunities( $niche );
+					$vault  = Divio_Link_Monitor::high_da_free_platforms();
+					$posted = get_option( 'divio_posted_platforms', array() ); if ( ! is_array( $posted ) ) { $posted = array(); }
+
+					echo '<div class="divio-box"><h2>1. 24 Verified Free High-DA Places You Can Actually Post &amp; Submit Today</h2>';
+					echo '<p>Filter: <a href="' . esc_url( admin_url( 'admin.php?page=seo-starter-divio&tab=where-to-post&cat=all' ) ) . '" class="button button-small">All (24)</a> ';
+					foreach ( array( 'Articles / Web 2.0', 'SaaS & Business Directories', 'PDF & Media Decks', 'Q&A & Communities' ) as $cf ) {
+						echo '<a href="' . esc_url( add_query_arg( array( 'page' => 'seo-starter-divio', 'tab' => 'where-to-post', 'cat' => $cf ), admin_url( 'admin.php' ) ) ) . '" class="button button-small">' . esc_html( $cf ) . '</a> ';
+					}
+					echo '</p><table class="widefat striped"><thead><tr><th>Platform</th><th>DA</th><th>Link Type</th><th>How to Post</th><th>Track / Add Live URL</th></tr></thead><tbody>';
+					foreach ( $vault as $v ) {
+						if ( 'all' !== $cat_f && $v['cat'] !== $cat_f ) { continue; }
+						$is_done = ! empty( $posted[ $v['name'] ] );
+						echo '<tr><td><a href="' . esc_url( $v['url'] ) . '" target="_blank"><strong>' . esc_html( $v['name'] ) . '</strong></a><br><small>' . esc_html( $v['cat'] ) . '</small></td>';
+						echo '<td>' . self::pill( 'DA ' . $v['da'], 'pill-green' ) . '</td><td>' . esc_html( $v['rel'] ) . '</td><td>' . esc_html( $v['how'] ) . '</td><td>';
+						if ( $is_done ) { echo '<span style="color:#00a32a"><strong>Posted (' . esc_html( $posted[ $v['name'] ] ) . ')</strong></span>'; }
+						else {
+							echo '<form method="post">'; wp_nonce_field( 'divio_posted' );
+							echo '<input type="hidden" name="plat_name" value="' . esc_attr( $v['name'] ) . '"><input type="url" name="posted_url" placeholder="Paste your live post URL (optional)" style="width:180px"> <button name="divio_mark_posted" class="button button-small button-primary">Mark Posted</button></form>';
+						}
+						echo '</td></tr>';
+					}
+					echo '</tbody></table></div>';
+
+					echo '<div class="divio-box"><h2>2. Fresh Live Discussions &amp; Niche Guest Post Search (Topic: <em>' . esc_html( $opps['niche'] ) . '</em>)</h2>';
+					echo '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px"><form method="get"><input type="hidden" name="page" value="seo-starter-divio"><input type="hidden" name="tab" value="where-to-post"><input type="text" name="niche" class="regular-text" value="' . esc_attr( $niche ) . '" placeholder="Change topic..."> <button class="button">Search Topic</button></form>';
+					echo '<form method="post">'; wp_nonce_field( 'divio_ro' ); echo '<input type="hidden" name="niche" value="' . esc_attr( $opps['niche'] ) . '"><button name="divio_refresh_opps" class="button button-primary">Shuffle / Refresh Live Threads</button></form></div>';
+					echo '<h3>Live Reddit Threads</h3><ul class="divio-list">';
+					foreach ( $opps['reddit'] as $rd ) { echo '<li><a href="' . esc_url( $rd['url'] ) . '" target="_blank">' . esc_html( $rd['title'] ) . '</a> (' . esc_html( $rd['sub'] . ', ' . $rd['comments'] . ' comments' ) . ')</li>'; }
+					if ( empty( $opps['reddit'] ) ) { echo '<li>No Reddit threads returned — click Shuffle/Refresh.</li>'; }
+					echo '</ul><h3>Live Hacker News Threads (DA 91)</h3><ul class="divio-list">';
+					foreach ( $opps['hn'] as $hn ) { echo '<li><a href="' . esc_url( $hn['url'] ) . '" target="_blank">' . esc_html( $hn['title'] ) . '</a> (' . esc_html( $hn['comments'] ) . ' comments)</li>'; }
+					echo '</ul><h3>Live Dev.to Discussions (DA 86)</h3><ul class="divio-list">';
+					foreach ( $opps['devto'] as $dv ) { echo '<li><a href="' . esc_url( $dv['url'] ) . '" target="_blank">' . esc_html( $dv['title'] ) . '</a></li>'; }
+					echo '</ul><h3>Clean Guest Post &amp; Resource Page Searches (No Listicle Spam)</h3><ul class="divio-list">';
+					foreach ( $opps['searches'] as $lbl => $su ) { echo '<li><a href="' . esc_url( $su ) . '" target="_blank"><strong>' . esc_html( $lbl ) . '</strong></a></li>'; }
+					echo '</ul></div>';
+
+					echo '<div class="divio-box"><h2>3. Tracked &amp; Auto-Discovered Backlinks</h2><div style="display:flex;gap:10px;margin-bottom:8px"><form method="post">'; wp_nonce_field( 'divio_disc' ); echo '<button name="divio_discover_links" class="button button-primary">Check Incoming Referrers</button></form><form method="post">'; wp_nonce_field( 'divio_cb' ); echo '<button name="divio_check_batch" class="button">Verify Next 10 Links</button></form></div><table class="widefat striped"><thead><tr><th>Type</th><th>URL</th><th>HTTP</th><th>Status</th><th>Rel</th><th>Anchor</th></tr></thead><tbody>';
+					foreach ( Divio_DB::get_links() as $l ) {
+						echo '<tr><td>' . esc_html( strtoupper( $l->link_type ) ) . '</td><td><a href="' . esc_url( $l->source_url ) . '" target="_blank">' . esc_html( $l->source_url ) . '</a></td><td>' . esc_html( $l->last_status ?: '-' ) . '</td><td>' . ( $l->last_checked ? self::pill( $l->link_found ? 'LIVE' : 'MISSING', $l->link_found ? 'pill-green' : 'pill-red' ) : 'Pending' ) . '</td><td>' . esc_html( $l->rel_type ?: '-' ) . '</td><td>' . esc_html( $l->anchor_text ?: '-' ) . '</td></tr>';
+					}
+					echo '</tbody></table></div>';
 				} elseif ( 'technical-seo' === $tab ) {
 					$psi = get_transient( 'divio_psi_mobile' );
 					echo '<div class="divio-box"><h2>Mobile PageSpeed Insights</h2><form method="post" style="margin-bottom:8px">'; wp_nonce_field( 'divio_psi' ); echo '<button name="divio_run_psi" class="button button-primary">Run Mobile PageSpeed Check Now</button></form>';
 					if ( is_array( $psi ) && empty( $psi['error'] ) ) { echo '<p><strong>Score:</strong> ' . esc_html( $psi['score'] ) . '/100 | <strong>LCP:</strong> ' . esc_html( $psi['lcp'] ) . ' | <strong>TBT:</strong> ' . esc_html( $psi['tbt'] ) . ' | <strong>CLS:</strong> ' . esc_html( $psi['cls'] ) . '</p>'; }
-					echo '</div><div class="divio-box"><h2>21-Point Technical SEO &amp; Trust Audit</h2><table class="widefat striped"><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>Step-by-Step How to Fix</th></tr></thead><tbody>';
+					echo '</div><div class="divio-box"><h2>21-Point Technical SEO &amp; Trust Audit</h2><table class="widefat striped"><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>How to Fix</th></tr></thead><tbody>';
 					foreach ( Divio_Technical_SEO::run() as $c ) { $cls = 'PASS' === $c['sev'] ? 'pill-green' : ( 'MED' === $c['sev'] ? 'pill-yellow' : 'pill-red' ); echo '<tr><td><strong>' . esc_html( $c['label'] ) . '</strong></td><td>' . self::pill( $c['sev'], $cls ) . '</td><td>' . esc_html( $c['detail'] ) . '</td><td>' . esc_html( $c['how'] ) . '</td></tr>'; }
 					echo '</tbody></table></div>';
 				} elseif ( 'architecture' === $tab ) {
@@ -1107,29 +1392,19 @@ class Divio_Admin {
 					$auds = Divio_DB::get_audits( 1000 ); $decay = Divio_Site_Kit::content_decay();
 					echo '<div class="divio-box"><h2>Content Decay (Last 28d vs Prior 28d)</h2>';
 					if ( empty( $decay ) ) { echo '<p>No decaying pages detected.</p>'; }
-					else { echo '<table class="widefat striped"><thead><tr><th>URL</th><th>Prev Clicks</th><th>Now</th><th>Diff</th><th>Pos Shift</th></tr></thead><tbody>'; foreach ( $decay as $d ) { echo '<tr><td>' . esc_html( $d['url'] ) . '</td><td>' . esc_html( $d['prev_clicks'] ) . '</td><td>' . esc_html( $d['cur_clicks'] ) . '</td><td>' . esc_html( $d['click_diff'] ) . '</td><td>+' . esc_html( $d['pos_shift'] ) . '</td></tr>'; } echo '</tbody></table>'; }
+					else { echo '<table class="widefat striped"><thead><tr><th>URL</th><th>Prev</th><th>Now</th><th>Diff</th><th>Pos</th></tr></thead><tbody>'; foreach ( $decay as $d ) { echo '<tr><td>' . esc_html( $d['url'] ) . '</td><td>' . esc_html( $d['prev_clicks'] ) . '</td><td>' . esc_html( $d['cur_clicks'] ) . '</td><td>' . esc_html( $d['click_diff'] ) . '</td><td>+' . esc_html( $d['pos_shift'] ) . '</td></tr>'; } echo '</tbody></table>'; }
 					echo '</div><div class="divio-box"><h2>Internal Link Opportunities</h2><ul class="divio-list">';
 					foreach ( ( $arch['link_opps'] ?? array() ) as $lo ) { echo '<li>On <strong><a href="' . esc_url( get_edit_post_link( $lo['source_id'] ) ) . '">' . esc_html( get_the_title( $lo['source_id'] ) ) . '</a></strong> -> link <code>' . esc_html( $lo['phrase'] ) . '</code> to ' . esc_html( $lo['target_url'] ) . '</li>'; }
-					echo '</ul></div><div class="divio-box"><h2>Orphan Pages &amp; Cannibalization</h2><ul class="divio-list">';
+					echo '</ul></div><div class="divio-box"><h2>Orphans &amp; Cannibalization</h2><ul class="divio-list">';
 					foreach ( $auds as $a ) { if ( 0 === (int) $a->incoming_links ) { echo '<li>[Orphan] <a href="' . esc_url( get_edit_post_link( $a->post_id ) ) . '">' . esc_html( get_the_title( $a->post_id ) ) . '</a></li>'; } }
 					foreach ( ( $arch['cannibalization'] ?? array() ) as $sig => $ids ) { echo '<li>[Cannibalization: "' . esc_html( $sig ) . '"] IDs ' . esc_html( implode( ', ', $ids ) ) . '</li>'; }
 					echo '</ul></div>';
 				} elseif ( 'ai-citations' === $tab ) {
 					$seed = sanitize_text_field( wp_unslash( $_GET['seed'] ?? '' ) ); $auto = Divio_AI_Questions::auto_find_all( $seed ); $log = get_option( 'divio_ai_log', array() );
-					echo '<div class="divio-box"><h2>AI Crawler Hits &amp; Referral Traffic</h2><p><strong>Bots:</strong> ' . esc_html( ! empty( $log['bots'] ) ? wp_json_encode( $log['bots'] ) : 'None yet' ) . '<br><strong>Referrals:</strong> ' . esc_html( ! empty( $log['refs'] ) ? wp_json_encode( $log['refs'] ) : 'None yet' ) . '</p></div>';
-					echo '<div class="divio-box"><h2>Auto-Discovered Questions (' . esc_html( implode( ', ', $auto['seeds'] ) ) . ')</h2><form method="post" style="margin-bottom:10px">'; wp_nonce_field( 'divio_rq' ); echo '<button name="divio_refresh_questions" class="button button-primary">Refresh Auto-Questions</button></form>';
-					echo '<ul class="divio-list"><li>' . implode( '</li><li>', array_map( 'esc_html', $auto['suggest'] ) ) . '</li></ul>';
+					echo '<div class="divio-box"><h2>AI Crawler Hits &amp; Referral Traffic</h2><p><strong>Bots:</strong> ' . esc_html( ! empty( $log['bots'] ) ? wp_json_encode( $log['bots'] ) : 'None yet' ) . '<br><strong>Referrals:</strong> ' . esc_html( ! empty( $log['refs'] ) ? wp_json_encode( $log['refs'] ) : 'None yet' ) . '</p><p><a class="button" href="' . esc_url( admin_url( 'admin.php?page=seo-starter-divio&tab=cleanup' ) ) . '">Manage Log</a></p></div>';
+					echo '<div class="divio-box"><h2>Auto-Discovered Questions (' . esc_html( implode( ', ', $auto['seeds'] ) ) . ')</h2><form method="post" style="margin-bottom:10px">'; wp_nonce_field( 'divio_rq' ); echo '<button name="divio_refresh_questions" class="button button-primary">Refresh Auto-Questions</button></form><ul class="divio-list"><li>' . implode( '</li><li>', array_map( 'esc_html', $auto['suggest'] ) ) . '</li></ul>';
 					if ( $auto['reddit'] ) { echo '<h3>Live Reddit Questions</h3><ul class="divio-list">'; foreach ( $auto['reddit'] as $rq ) { echo '<li><a href="' . esc_url( $rq['url'] ) . '" target="_blank">' . esc_html( $rq['q'] ) . '</a> (' . esc_html( $rq['sub'] ) . ')</li>'; } echo '</ul>'; }
 					echo '</div>';
-				} elseif ( 'where-to-post' === $tab ) {
-					$niche = sanitize_text_field( wp_unslash( $_GET['niche'] ?? '' ) ); $places = Divio_Link_Monitor::find_where_to_post( $niche );
-					echo '<div class="divio-box"><h2>Where to Post (' . esc_html( $places['niche'] ) . ')</h2><form method="get"><input type="hidden" name="page" value="seo-starter-divio"><input type="hidden" name="tab" value="where-to-post"><input type="text" name="niche" class="regular-text" value="' . esc_attr( $niche ) . '"> <button class="button">Find Places</button></form>';
-					echo '<h3>Guest Posts</h3><ul class="divio-list">'; foreach ( $places['guest_posts'] as $gp ) { echo '<li><a href="' . esc_url( $gp['url'] ) . '" target="_blank">' . esc_html( $gp['title'] ) . '</a></li>'; } echo '</ul>';
-					echo '<h3>Reddit</h3><ul class="divio-list">'; foreach ( $places['reddit'] as $rd ) { echo '<li><a href="' . esc_url( $rd['url'] ) . '" target="_blank">' . esc_html( $rd['title'] ) . '</a> (' . esc_html( $rd['sub'] ) . ')</li>'; } echo '</ul>';
-					echo '<h3>Web 2.0 / 3.0</h3><ul class="divio-list">'; foreach ( $places['tech_web20'] as $tw ) { echo '<li><strong>' . esc_html( $tw['platform'] ) . ':</strong> <a href="' . esc_url( $tw['url'] ) . '" target="_blank">' . esc_html( $tw['title'] ) . '</a></li>'; } echo '</ul></div>';
-					echo '<div class="divio-box"><h2>Auto-Discovered Backlinks</h2><form method="post" style="margin-bottom:8px">'; wp_nonce_field( 'divio_disc' ); echo '<button name="divio_discover_links" class="button button-primary">Scan New Backlinks</button></form><ul class="divio-list">';
-					foreach ( Divio_DB::get_links() as $l ) { echo '<li>[' . esc_html( strtoupper( $l->link_type ) ) . '] ' . esc_html( $l->source_url ) . ' (' . esc_html( $l->rel_type ) . ')</li>'; }
-					echo '</ul></div>';
 				} elseif ( 'site-kit' === $tab ) {
 					$st = Divio_Site_Kit::status(); echo '<div class="divio-box"><h2>Google Site Kit</h2><p>' . esc_html( $st['msg'] ) . '</p>';
 					if ( $st['sc'] || $st['ga'] ) { echo '<form method="post">'; wp_nonce_field( 'divio_sk' ); echo '<button name="divio_refresh_sk" class="button">Refresh Stats</button></form>'; } echo '</div>';
@@ -1143,20 +1418,23 @@ class Divio_Admin {
 						echo '<tr><td><a href="' . esc_url( get_edit_post_link( $r->post_id ) ) . '">' . esc_html( get_the_title( $r->post_id ) ) . '</a></td><td>' . self::pill( $r->spam_risk_score . '/100', $r->spam_risk_score >= 50 ? 'pill-red' : 'pill-green' ) . '</td><td>' . ( $fl ? implode( '<br>', array_map( 'esc_html', $fl ) ) : 'Clean' ) . '</td><td>' . implode( '<br>', array_map( 'esc_html', array_slice( $rc, 0, 3 ) ) ) . '</td><td><a href="' . esc_url( $nu ) . '" class="button button-small">' . ( $ni ? 'ON' : 'Set' ) . '</a></td></tr>';
 					}
 					echo '</tbody></table>';
+				} elseif ( 'cleanup' === $tab ) {
+					self::cleanup_panel();
 				} elseif ( 'settings' === $tab ) {
 					$s = get_option( 'divio_seo_settings', array() ); $bv = ! empty( $s['brand_voice'] ) ? $s['brand_voice'] : Divio_Gemini::auto_brand_prompt();
 					echo '<div class="divio-box"><h2>Export ZIP &amp; Auto-Brand</h2><div style="display:flex;gap:10px"><form method="post">'; wp_nonce_field( 'divio_export_zip_action' ); echo '<button name="divio_export_zip" class="button">Download .zip</button></form><form method="post">'; wp_nonce_field( 'divio_auto_brand_action' ); echo '<button name="divio_auto_brand" class="button button-primary">Auto-Build Brand Prompt</button></form></div></div>';
 					echo '<form method="post" class="divio-box">'; wp_nonce_field( 'divio_set' ); echo '<table class="form-table">';
 					echo '<tr><th>Auto rel="sponsored"</th><td><input type="checkbox" name="auto_sponsored" value="1" ' . checked( ! empty( $s['auto_sponsored'] ), true, false ) . '></td></tr>';
 					echo '<tr><th>Auto-Noindex Thin</th><td><input type="checkbox" name="auto_noindex_thin" value="1" ' . checked( ! empty( $s['auto_noindex_thin'] ), true, false ) . '></td></tr>';
-					echo '<tr><th>Auto-Schema (Org/Article/FAQ)</th><td><input type="checkbox" name="auto_schema" value="1" ' . checked( ! empty( $s['auto_schema'] ), true, false ) . '></td></tr>';
-					echo '<tr><th>Auto IndexNow (Bing/ChatGPT)</th><td><input type="checkbox" name="auto_indexnow" value="1" ' . checked( ! isset( $s['auto_indexnow'] ) || ! empty( $s['auto_indexnow'] ), true, false ) . '></td></tr>';
+					echo '<tr><th>Auto-Schema</th><td><input type="checkbox" name="auto_schema" value="1" ' . checked( ! empty( $s['auto_schema'] ), true, false ) . '></td></tr>';
+					echo '<tr><th>FAQ Schema</th><td><input type="checkbox" name="auto_faq" value="1" ' . checked( ! isset( $s['auto_faq'] ) || ! empty( $s['auto_faq'] ), true, false ) . '></td></tr>';
+					echo '<tr><th>Auto IndexNow</th><td><input type="checkbox" name="auto_indexnow" value="1" ' . checked( ! isset( $s['auto_indexnow'] ) || ! empty( $s['auto_indexnow'] ), true, false ) . '></td></tr>';
 					echo '<tr><th>Auto Serve /llms.txt</th><td><input type="checkbox" name="auto_llms_txt" value="1" ' . checked( ! empty( $s['auto_llms_txt'] ), true, false ) . '></td></tr>';
 					echo '<tr><th>Auto-Catch Backlinks</th><td><input type="checkbox" name="auto_backlink_catch" value="1" ' . checked( ! isset( $s['auto_backlink_catch'] ) || ! empty( $s['auto_backlink_catch'] ), true, false ) . '></td></tr>';
 					echo '<tr><th>Thin Word Limit</th><td><input type="number" name="thin_word_limit" value="' . esc_attr( $s['thin_word_limit'] ?? 250 ) . '"></td></tr>';
 					echo '<tr><th>Affiliate Patterns</th><td><input type="text" name="affiliate_patterns" class="large-text" value="' . esc_attr( $s['affiliate_patterns'] ?? '' ) . '"></td></tr>';
-					echo '<tr><th>PageSpeed API Key (Optional)</th><td><input type="password" name="psi_api_key" class="regular-text" value="' . esc_attr( $s['psi_api_key'] ?? '' ) . '"></td></tr>';
-					echo '<tr><th>Brand Prompt (Auto)</th><td><textarea name="brand_voice" rows="4" class="large-text">' . esc_textarea( $bv ) . '</textarea></td></tr>';
+					echo '<tr><th>PageSpeed API Key</th><td><input type="password" name="psi_api_key" class="regular-text" value="' . esc_attr( $s['psi_api_key'] ?? '' ) . '"></td></tr>';
+					echo '<tr><th>Brand Prompt</th><td><textarea name="brand_voice" rows="4" class="large-text">' . esc_textarea( $bv ) . '</textarea></td></tr>';
 					echo '<tr><th>Update Manifest JSON</th><td><input type="url" name="update_manifest_url" class="large-text" value="' . esc_attr( $s['update_manifest_url'] ?? '' ) . '"></td></tr>';
 					echo '</table><button name="divio_save_settings" class="button button-primary">Save Settings</button></form>';
 				} else {
